@@ -14,6 +14,11 @@ h1{font-size:18px;margin:0 0 4px}h2{font-size:14px;margin:22px 0 8px;color:var(-
 .wt{border:1px solid var(--line2);border-radius:8px;padding:6px 8px;background:var(--raise);min-width:180px}
 .badge{display:inline-block;font-size:11px;padding:1px 6px;border-radius:999px;border:1px solid var(--line3);margin-left:4px}
 .badge.warn{border-color:var(--amber-line);color:var(--amber)}
+.row{cursor:pointer}.row.selected{border-color:var(--fg)}.actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}
+button{font:inherit;padding:3px 10px;border-radius:8px;border:1px solid var(--line3);background:var(--raise);color:var(--fg);cursor:pointer}button.primary{background:var(--fg);color:var(--bg)}
+.item{margin:4px 0}.item button{margin-left:6px;font-size:12px;padding:1px 8px}h4{margin:12px 0 4px;font-size:13px}
+form.add{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}input,select{font:inherit;padding:3px 6px;border-radius:6px;border:1px solid var(--line3);background:var(--bg);color:var(--fg)}
+dialog{max-width:720px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg)}pre{white-space:pre-wrap;background:var(--raise);padding:8px;border-radius:8px;max-height:50vh;overflow:auto}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
 </style>
 </head>
@@ -25,6 +30,9 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
 <div id="needs"></div>
 <h2>Projects</h2>
 <div id="projects"></div>
+<h2>Project</h2>
+<div id="detail"></div>
+<dialog id="dlg"></dialog>
 <script src="/board.js"></script>
 </body>
 </html>

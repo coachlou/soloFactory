@@ -73,3 +73,33 @@ export async function factoryBoard({ root, env = process.env } = {}) {
     projects: results.flatMap((r) => r.ok ? r.data.projects : []),
   };
 }
+
+// The verbs the board may run (spec §4 "Actions"). Not here on purpose: unlock (needs your terminal), init and sync
+// (PR 3 and the CLI's own yes), lease/drive/home (internal), and the bring-home git lines (spec §7).
+const ACTIONS = new Set(["status", "advise", "gate", "pace", "snapshot", "promote", "merge", "publish",
+  "backlog add", "backlog next", "backlog resume", "backlog cancel", "release freeze", "release tag",
+  "afk run", "afk stop", "afk pause", "afk resume", "afk report"]);
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+// Throws on anything the board should never send. --yes is added by run() only, after the user's click.
+export function checkAction(argv) {
+  if (!Array.isArray(argv) || !argv.length || argv.some((a) => typeof a !== "string")) throw new Error("argv must be a non-empty array of strings");
+  const verb = ACTIONS.has(argv[0]) ? argv[0] : `${argv[0]} ${argv[1]}`;
+  if (!ACTIONS.has(verb)) throw new Error(`The board does not run factory ${verb}.`);
+  if (argv.some((a) => a === "--yes" || a === "--json" || a === "--hook")) throw new Error("--yes, --json and --hook are added by SoloFactory, not sent.");
+  if (verb === "advise") checkItemId(argv[1]);
+  if (["backlog resume", "backlog cancel"].includes(verb)) checkItemId(argv[2]);
+  if (verb === "afk resume" && !RUN_ID.test(argv[2] ?? "")) throw new Error(`Not an AFK run id: ${argv[2]}`);
+  const item = argv.indexOf("--item");
+  if (item >= 0) checkItemId(argv[item + 1]);
+  return argv;
+}
+
+// A project the board listed: a folder directly in root or root/projects. Anything else is refused.
+export async function projectDir(root, dir) {
+  const full = path.resolve(String(dir ?? ""));
+  const parent = path.dirname(full);
+  if (!root || ![path.resolve(root), path.resolve(root, "projects")].includes(parent)) throw new Error("Not a project in this SoloFactory folder.");
+  if (!(await stat(full).catch(() => null))?.isDirectory()) throw new Error("That project folder is gone.");
+  return full;
+}
