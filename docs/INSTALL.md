@@ -237,6 +237,12 @@ the two LTS lines: **Node 26 LTS** (recommended) and **Node 24 LTS**. `v24.3.0` 
 start it, with a warning, because they are untested and builds can fail on them; below 22 it
 will not start.
 
+**Python and the factory CLI (the Board page only):** the Board (`/board`) runs BigFactory's
+`factory` CLI, which needs Python 3.9 or newer (`python3 --version`). SoloFactory finds the CLI
+from `SOLOFACTORY_FACTORY_BIN`, then `factory` on PATH, then a project's
+`.ailib/factory/factory`. If none is found or it cannot run, the Board says so; the rest of
+SoloFactory works without it.
+
 **macOS already has** `curl`, `tar`, `rsync`, and `bash`. Do not install those, and do not
 mention them.
 

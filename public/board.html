@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SoloFactory board</title>
+<link rel="stylesheet" href="/styles.css">
+<style>
+body{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,sans-serif;padding:20px;max-width:1100px;margin:0 auto}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:14px;margin:22px 0 8px;color:var(--text2)}
+.muted{color:var(--muted)}.problem{border:1px solid var(--red-line);background:var(--red-bg);color:var(--red-text);padding:10px 12px;border-radius:10px}
+.card,.row{border:1px solid var(--line);background:var(--card);border-radius:10px;padding:10px 12px;margin:0 0 8px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-start}.row>b{min-width:140px}
+.wt{border:1px solid var(--line2);border-radius:8px;padding:6px 8px;background:var(--raise);min-width:180px}
+.badge{display:inline-block;font-size:11px;padding:1px 6px;border-radius:999px;border:1px solid var(--line3);margin-left:4px}
+.badge.warn{border-color:var(--amber-line);color:var(--amber)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
+</style>
+</head>
+<body>
+<h1>Board</h1>
+<div class="muted" id="meta">Loading…</div>
+<div id="problem"></div>
+<h2>Needs you</h2>
+<div id="needs"></div>
+<h2>Projects</h2>
+<div id="projects"></div>
+<script src="/board.js"></script>
+</body>
+</html>

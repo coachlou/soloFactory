@@ -26,6 +26,7 @@ import { createFixtureProvider } from "./fixture-provider.mjs";
 import { createUpdateChecker } from "./update-check.mjs";
 import { createUpdateRunner } from "./update-run.mjs";
 import { nodeVersionStatus } from "./node-version.mjs";
+import { factoryBoard } from "./factory-cli.mjs";
 import { REPORTABLE_STATES, buildDiagnostics, issuesConfig, renderReport, scrub, validateFeedback } from "./feedback.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -327,6 +328,7 @@ export async function createSoloFactoryServer(options = {}) {
   const issues = issuesConfig(issuesUrl);
   if (issuesUrl && !issues) console.warn("SOLOFACTORY_ISSUES_URL must look like https://github.com/<owner>/<repo>/issues with no query or fragment; GitHub links are disabled.");
 
+  let factoryCall = null;
   const server = http.createServer(async (request, response) => {
     try {
       const url = new URL(request.url, "http://127.0.0.1");
@@ -348,6 +350,12 @@ export async function createSoloFactoryServer(options = {}) {
       }
       if (updater.running && request.method === "POST" && url.pathname.startsWith("/api/jobs")) {
         return json(response, 409, { error: "SoloFactory is updating. Runs can start again after it restarts." });
+      }
+      // The BigFactory board (spec §4), read-only: `factory status --all` over the projects. One call in flight,
+      // shared by every poller. The old /api/board stays for the 0.14.0 runs view until the engine goes (PR 4).
+      if (request.method === "GET" && url.pathname === "/api/factory/board") {
+        factoryCall ??= factoryBoard({ root, env: options.factoryEnv ?? process.env }).finally(() => { factoryCall = null; });
+        return json(response, 200, await factoryCall);
       }
       if (request.method === "GET" && url.pathname === "/api/board") {
         return json(response, 200, await board());
@@ -1179,7 +1187,7 @@ function json(response, status, body) {
 }
 
 async function serveStatic(response, pathname) {
-  const map = { "/": "index.html", "/app.js": "app.js", "/styles.css": "styles.css" };
+  const map = { "/": "index.html", "/app.js": "app.js", "/styles.css": "styles.css", "/board": "board.html", "/board.js": "board.js" };
   const file = pathname === "/manual" ? manualFile : map[pathname] && path.join(publicRoot, map[pathname]);
   if (!file) return json(response, 404, { error: "Not found" });
   const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" };
