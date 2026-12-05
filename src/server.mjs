@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { appendFile, lstat, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
@@ -15,6 +16,7 @@ import { backupStatus, dataShape, readConfirmation, shapeChanges, writeConfirmat
 import {
   COVERAGE_KEYS,
   INTERVIEW_RESPONSE_SCHEMA,
+  briefMarkdown,
   briefNotices,
   runGuideTurn,
   makeOpeningTurn,
@@ -63,7 +65,8 @@ export async function createSoloFactoryServer(options = {}) {
   const storeFor = (id) => stores.get(id) ?? stores.set(id, new JobStore(path.join(root, id))).get(id);
   async function openProject(id) {
     const next = storeFor(id);
-    await next.init();
+    // A BigFactory project (.factory/config) gets none of the 0.14.0 scaffolding: no .solofactory/, no templates.
+    if (!(await isFactoryProject(next.project))) await next.init();
     // No recoverInterrupted here: another project's run may be live. Restart recovery runs once, at startup.
     for (const job of await next.list()) await ensureRecovery(job, next);
     active = { id, dir: next.project };
@@ -263,6 +266,24 @@ export async function createSoloFactoryServer(options = {}) {
     }));
   }
 
+  // Projects SoloFactory 0.14.0 built (spec §4c): not yet moved (no .factory/config), or moved with runs that never
+  // finished. Those are listed for Re-add through intake; nothing is converted on its own.
+  async function olderProjects() {
+    const older = [];
+    for (const project of await discoverProjects(root)) {
+      const dir = path.join(root, project.id);
+      if (!(await stat(path.join(dir, ".solofactory")).catch(() => null))) continue;
+      const migrated = await isFactoryProject(dir);
+      const readded = await readReadded(dir);
+      const unfinished = (await storeFor(project.id).list())
+        .filter((job) => UNFINISHED.has(job.state) && !job.dismissed && job.brief && !readded.includes(job.id))
+        .map((job) => ({ jobId: job.id, title: job.brief.workingName ?? job.brief.promise ?? job.id, state: job.state }));
+      if (migrated && !unfinished.length) continue;
+      older.push({ path: dir, name: project.name, migrated, running: runs.has(project.id) || queue.some((e) => e.projectId === project.id), unfinished });
+    }
+    return older;
+  }
+
   // Board (docs/run-board-and-controls-spec.md): every project's jobs bucketed by state.
   // ponytail: re-lists each project's jobs per poll on top of discoverProjects; cache if it shows.
   const BOARD_COLUMN = { repairing: "building", failed: "parked", interrupted: "parked", cancelled: "parked", paused: "parked" };
@@ -347,13 +368,14 @@ export async function createSoloFactoryServer(options = {}) {
         const { status, ...body } = await updater.start((await readJson(request)).provider);
         return json(response, status, body);
       }
-      if (updater.running && request.method === "POST" && (url.pathname.startsWith("/api/jobs") || url.pathname === "/api/factory/run")) {
+      if (updater.running && request.method === "POST" && (url.pathname.startsWith("/api/jobs") || url.pathname.startsWith("/api/factory/"))) {
         return json(response, 409, { error: "SoloFactory is updating. Runs can start again after it restarts." });
       }
       // The BigFactory board (spec §4), read-only: `factory status --all` over the projects. One call in flight,
       // shared by every poller. The old /api/board stays for the 0.14.0 runs view until the engine goes (PR 4).
       if (request.method === "GET" && url.pathname === "/api/factory/board") {
-        factoryCall ??= factoryBoard({ root, env: options.factoryEnv ?? process.env }).finally(() => { factoryCall = null; });
+        factoryCall ??= Promise.all([factoryBoard({ root, env: options.factoryEnv ?? process.env }), olderProjects()])
+          .then(([board, older]) => ({ ...board, older })).finally(() => { factoryCall = null; });
         return json(response, 200, await factoryCall);
       }
       // One factory verb in one listed project (spec §4 actions). Gated verbs go without --yes first; the CLI's
@@ -365,6 +387,59 @@ export async function createSoloFactoryServer(options = {}) {
         try { dir = await projectDir(root, body.path); argv = checkAction(body.argv); } catch (error) { return json(response, 400, { error: error.message }); }
         const env = options.factoryEnv ?? process.env;
         return json(response, 200, await runFactory(dir, argv, { yes: body.yes === true, bin: await locateFactory({ root, env }), env }));
+      }
+      // The interview's handoff (spec §3 G3): the server writes the ready brief (or a 0.14.0 run's brief, for Re-add)
+      // to a file outside the repo and runs `factory intake <file>`, a headless session that proposes items. Yes
+      // runs it again with --yes on the same untouched file, so what lands is the list the user saw.
+      if (url.pathname === "/api/factory/intake") {
+        if (request.method !== "POST" || !fromThisPage(request)) return json(response, 403, { error: "Not allowed." });
+        const body = await readJson(request);
+        let dir;
+        try { dir = await projectDir(root, body.path); } catch (error) { return json(response, 400, { error: error.message }); }
+        if (!(await isFactoryProject(dir))) return json(response, 409, { error: "This project is not on BigFactory yet. Move it first." });
+        const file = path.join(home, "briefs", `${path.basename(dir)}-${createHash("sha1").update(dir).digest("hex").slice(0, 8)}.md`);
+        const env = options.factoryEnv ?? process.env;
+        const bin = await locateFactory({ root, env });
+        const id = path.relative(root, dir);
+        if (body.yes === true) {
+          const result = await runFactory(dir, ["intake", file], { yes: true, bin, env });
+          if (result.ok) {
+            if (body.jobId) await markReadded(dir, body.jobId);
+            else await rm(draftFile(dir), { force: true });
+          }
+          return json(response, 200, result);
+        }
+        let brief;
+        if (body.jobId !== undefined) {
+          if (typeof body.jobId !== "string" || !/^[a-z0-9-]+$/.test(body.jobId)) return json(response, 400, { error: "jobId must be a run id." });
+          brief = (await storeFor(id).list()).find((job) => job.id === body.jobId)?.brief;
+          if (!brief) return json(response, 404, { error: `No brief for run ${body.jobId}.` });
+        } else {
+          try { brief = validateInterviewResult({ message: "Ready", status: "ready", coverage: body.coverage, brief: body.brief }).brief; }
+          catch (error) { return json(response, 400, { error: error.message }); }
+        }
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, briefMarkdown(brief));
+        // ponytail: one long request; the intake session usually takes a few minutes (timeout.advise caps it).
+        return json(response, 200, await runFactory(dir, ["intake", file], { bin, env, timeoutMs: 30 * 60_000 }));
+      }
+      // The 0.14.0 migration (spec §4c). init has no gate of its own, so the server asks first, in the same
+      // needs-yes shape the board's dialog shows, and runs `factory init --level vibe` only on yes: true.
+      if (url.pathname === "/api/factory/migrate") {
+        if (request.method !== "POST" || !fromThisPage(request)) return json(response, 403, { error: "Not allowed." });
+        const body = await readJson(request);
+        let dir;
+        try { dir = await projectDir(root, body.path); } catch (error) { return json(response, 400, { error: error.message }); }
+        const id = path.relative(root, dir);
+        if (await isFactoryProject(dir)) return json(response, 409, { error: "This project is already on BigFactory." });
+        if (runs.has(id) || queue.some((entry) => entry.projectId === id)) {
+          return json(response, 409, { error: "A SoloFactory 0.14.0 run is still running or queued here. Let it finish or stop it on the main page, then move the project." });
+        }
+        if (body.yes !== true) return json(response, 200, { ok: false, code: "needs-yes", error: { code: "needs-yes", message: `Move ${path.basename(dir)} to BigFactory? factory init --level vibe adds, without committing:`, files: MIGRATE_FILES } });
+        const env = options.factoryEnv ?? process.env;
+        const result = await runFactory(dir, ["init", dir, "--target", "web", "--level", "vibe", "--name", path.basename(dir)], { bin: await locateFactory({ root, env }), env });
+        if (result.ok) await ignoreLines(dir, [".solofactory/", ...UI_IGNORES]);
+        return json(response, 200, result);
       }
       if (request.method === "GET" && url.pathname === "/api/board") {
         return json(response, 200, await board());
@@ -378,7 +453,23 @@ export async function createSoloFactoryServer(options = {}) {
         if (!slug) return json(response, 400, { error: "Project name must contain letters or digits." });
         const id = `projects/${slug}`;
         if (await stat(path.join(root, id)).catch(() => null)) return json(response, 409, { error: `Project ${slug} already exists.` });
-        await new JobStore(path.join(root, id)).init();
+        const dir = path.join(root, id);
+        const env = options.factoryEnv ?? process.env;
+        const bin = await locateFactory({ root, env });
+        // ponytail: no factory CLI means the 0.14.0 scaffold, as before, until the engine goes (PR 4).
+        if (!bin) { await new JobStore(dir).init(); return selectProject(response, id); }
+        // git init first: factory init installs into an enclosing repo, and root can sit inside one (the source checkout).
+        await mkdir(dir, { recursive: true });
+        const git = (...args) => new JobStore(dir).git(...args);
+        await git("init", "-q", "-b", "main");
+        const result = await runFactory(dir, ["init", dir, "--target", "web", "--level", "vibe", "--name", slug], { bin, env });
+        if (!result.ok) {
+          await rm(dir, { recursive: true, force: true });
+          return json(response, 502, { error: `factory init failed: ${result.error.message}`, code: result.error.code });
+        }
+        await ignoreLines(dir, UI_IGNORES);
+        await git("add", "-A");
+        await git("commit", "-q", "--no-verify", "-m", "factory: init");
         return selectProject(response, id);
       }
       if (request.method === "POST" && url.pathname === "/api/projects/select") {
@@ -1033,6 +1124,28 @@ export async function createSoloFactoryServer(options = {}) {
 
 // A project is any non-hidden child of root/ or root/projects/ that is a git repo.
 // ponytail: readdir on every call; cache by mtime if a root ever holds hundreds of repos.
+const isFactoryProject = (dir) => stat(path.join(dir, ".factory", "config")).then(() => true, () => false);
+// Files SoloFactory itself writes into a project; kept out of git so the factory's gates see a clean tree.
+const UI_IGNORES = ["/.factory/draft-brief.json", "/.factory/uploads/"];
+const UNFINISHED = new Set(["queued", "failed", "interrupted", "cancelled", "paused"]);
+// What factory init adds to a project that has a repo (bigfactory cmd_init), for the migration's yes card.
+const MIGRATE_FILES = [".ailib/factory/ (the factory CLI, vendored)", ".factory/config (level: vibe, target: web)",
+  "README.md (if missing)", ".gitignore lines (.aai/HANDOFF.md, /.factory/afk.md, /.factory/inbox/)", ".gitattributes (if missing)",
+  ".claude/launch.json (if missing)", "a factory block in AGENTS.md and CLAUDE.md", ".claude/settings.json lease hooks",
+  "SoloFactory then adds .solofactory/ to .gitignore. .solofactory/ and the solofactory/release/N tags stay as they are."];
+async function ignoreLines(dir, lines) {
+  const file = path.join(dir, ".gitignore");
+  const current = await readFile(file, "utf8").catch(() => "");
+  const missing = lines.filter((line) => !current.split("\n").includes(line));
+  if (missing.length) await writeFile(file, `${current}${current && !current.endsWith("\n") ? "\n" : ""}${missing.join("\n")}\n`);
+}
+// Runs re-added through intake. The 0.14.0 dismiss would roll the run's files back, so a list of ids is kept instead.
+const readdedFile = (dir) => path.join(dir, ".solofactory", "readded.json");
+const readReadded = (dir) => readFile(readdedFile(dir), "utf8").then(JSON.parse).catch(() => []);
+async function markReadded(dir, jobId) {
+  await writeFile(readdedFile(dir), JSON.stringify([...new Set([...(await readReadded(dir)), jobId])]));
+}
+
 async function discoverProjects(root) {
   const projects = [];
   for (const parent of ["", "projects"]) {
@@ -1046,7 +1159,7 @@ async function discoverProjects(root) {
       const runs = await new JobStore(path.join(root, id)).list();
       // Queued runs wait behind the run that holds the project, so that run (often a parked one) is the one shown.
       const last = runs.find((r) => r.state !== "queued" && !r.dismissed) ?? runs.find((r) => !r.dismissed) ?? null;
-      projects.push({ id, name: entry.name, runCount: runs.length, lastRun: last ? { id: last.id, state: last.state, createdAt: last.createdAt, workingName: last.brief?.workingName ?? null } : null });
+      projects.push({ id, name: entry.name, path: path.join(root, id), factory: await isFactoryProject(path.join(root, id)), runCount: runs.length, lastRun: last ? { id: last.id, state: last.state, createdAt: last.createdAt, workingName: last.brief?.workingName ?? null } : null });
     }
   }
   return projects.sort((a, b) => a.name.localeCompare(b.name));

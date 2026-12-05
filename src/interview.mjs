@@ -266,3 +266,20 @@ export function makeOpeningTurn() {
     },
   };
 }
+
+// The ready brief as the Markdown file `factory intake` reads (spec §3 G3, Option B). The same brief always gives
+// the same bytes: intake --yes adds only the list proposed for that exact file.
+const BRIEF_SECTIONS = [["promise", "Promise"], ["primaryUser", "Primary user"], ["problem", "Problem"],
+  ["currentAlternative", "What they do today"], ["coreWorkflow", "Core workflow"], ["mustHaves", "Must-haves"],
+  ["acceptanceScenarios", "Acceptance scenarios"], ["nonGoals", "Not in this release"], ["dataAndAccess", "Data and access"],
+  ["integrations", "Integrations"], ["businessModel", "Business model"], ["usage", "Usage"], ["visualDirection", "Visual direction"],
+  ["deployment", "Deployment"], ["constraints", "Constraints"], ["manualChecks", "Checked by hand after install"], ["later", "Later"]];
+export function briefMarkdown(brief) {
+  const parts = [`# ${String(brief.workingName ?? "Untitled").trim()}`];
+  for (const [key, title] of BRIEF_SECTIONS) {
+    const value = brief[key];
+    if (Array.isArray(value) ? !value.length : !String(value ?? "").trim()) continue;
+    parts.push(`## ${title}\n\n${Array.isArray(value) ? value.map((v) => `- ${String(v).trim()}`).join("\n") : String(value).trim()}`);
+  }
+  return `${parts.join("\n\n")}\n`;
+}
