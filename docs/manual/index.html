@@ -173,6 +173,7 @@
     <tr><th>Variable</th><th>Meaning</th></tr>
     <tr><td><code>SOLOFACTORY_HOME</code></td><td>Where runs, projects and the demo live. Default <code>.solofactory/</code> inside the SoloFactory folder (installed folders use <code>.aai/memory/solofactory/</code>).</td></tr>
     <tr><td><code>SOLOFACTORY_ROOT</code></td><td>Where projects are discovered. Default: the home.</td></tr>
+    <tr><td><code>SOLOFACTORY_FACTORY_BIN</code></td><td>Path to BigFactory's <code>factory</code> CLI for the Board. Default: <code>factory</code> on PATH, then a project's <code>.ailib/factory/factory</code>.</td></tr>
     <tr><td><code>SOLOFACTORY_MAX_ACTIVE_RUNS</code></td><td>How many projects may build at once. Default 1.</td></tr>
     <tr><td><code>SOLOFACTORY_MAX_RUN_WORKERS</code></td><td>Workers one run may start before it parks for your go-ahead (Resume grants another allotment). Default 150; 0 turns the ceiling off.</td></tr>
     <tr><td><code>SOLOFACTORY_MAX_RUN_COST_USD</code></td><td>Dollars of Claude-reported cost one run may spend before it parks for your go-ahead (Resume grants another allotment). Default 30; 0 turns the ceiling off. Codex reports no cost, so a Codex run is held by the token and worker ceilings.</td></tr>
