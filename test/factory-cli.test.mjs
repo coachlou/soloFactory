@@ -183,6 +183,8 @@ test("POST /api/factory/intake writes the brief outside the repo, proposes, and 
   await assert.rejects(readFile(path.join(project, ".factory", "draft-brief.json")));
   assert.deepEqual(JSON.parse(await readFile(path.join(project, ".solofactory", "readded.json"), "utf8")), ["2026-01-01-abcd1234"]);
   assert.equal((await post("/api/factory/intake", { path: project, jobId: "../x" })).status, 400);
+  await post("/api/projects/select", { id: "projects/app" });
+  assert.equal((await (await post("/api/jobs", { provider: "fixture", brief: BRIEF, coverage: COMPLETE, transcript: [] })).json()).code, "factory_project");
   assert.equal((await post("/api/factory/intake", { path: project, jobId: "nope" })).status, 404);
 });
 

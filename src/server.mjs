@@ -675,6 +675,7 @@ export async function createSoloFactoryServer(options = {}) {
       }
       if (request.method === "POST" && url.pathname === "/api/jobs") {
         const body = await readJson(request);
+        if (await isFactoryProject(active.dir)) return json(response, 409, { error: "This project is on BigFactory: briefs go through factory intake, not a 0.14.0 run.", code: "factory_project" });
         const provider = requireProvider(body.provider, fixtureMode);
         // Every new run is planned; single builds exist only as history and cannot be requested.
         const sdlc = body.sdlc ?? "slices";
