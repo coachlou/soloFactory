@@ -26,7 +26,7 @@ import { createFixtureProvider } from "./fixture-provider.mjs";
 import { createUpdateChecker } from "./update-check.mjs";
 import { createUpdateRunner } from "./update-run.mjs";
 import { nodeVersionStatus } from "./node-version.mjs";
-import { factoryBoard } from "./factory-cli.mjs";
+import { checkAction, factoryBoard, locateFactory, projectDir, run as runFactory } from "./factory-cli.mjs";
 import { REPORTABLE_STATES, buildDiagnostics, issuesConfig, renderReport, scrub, validateFeedback } from "./feedback.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -343,12 +343,11 @@ export async function createSoloFactoryServer(options = {}) {
       if (url.pathname === "/api/update/run") {
         if (request.method === "GET") return json(response, 200, await updater.status());
         // It ends in a shell install, so only this page may start it: a JSON body forces a CORS preflight.
-        const origin = request.headers.origin;
-        if (request.method !== "POST" || !/^application\/json/.test(request.headers["content-type"] ?? "") || (origin && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin))) return json(response, 403, { error: "Not allowed." });
+        if (request.method !== "POST" || !fromThisPage(request)) return json(response, 403, { error: "Not allowed." });
         const { status, ...body } = await updater.start((await readJson(request)).provider);
         return json(response, status, body);
       }
-      if (updater.running && request.method === "POST" && url.pathname.startsWith("/api/jobs")) {
+      if (updater.running && request.method === "POST" && (url.pathname.startsWith("/api/jobs") || url.pathname === "/api/factory/run")) {
         return json(response, 409, { error: "SoloFactory is updating. Runs can start again after it restarts." });
       }
       // The BigFactory board (spec §4), read-only: `factory status --all` over the projects. One call in flight,
@@ -356,6 +355,16 @@ export async function createSoloFactoryServer(options = {}) {
       if (request.method === "GET" && url.pathname === "/api/factory/board") {
         factoryCall ??= factoryBoard({ root, env: options.factoryEnv ?? process.env }).finally(() => { factoryCall = null; });
         return json(response, 200, await factoryCall);
+      }
+      // One factory verb in one listed project (spec §4 actions). Gated verbs go without --yes first; the CLI's
+      // needs-yes answer comes back as is, and only the user's Yes click sends yes: true. Errors pass through.
+      if (url.pathname === "/api/factory/run") {
+        if (request.method !== "POST" || !fromThisPage(request)) return json(response, 403, { error: "Not allowed." });
+        const body = await readJson(request);
+        let dir, argv;
+        try { dir = await projectDir(root, body.path); argv = checkAction(body.argv); } catch (error) { return json(response, 400, { error: error.message }); }
+        const env = options.factoryEnv ?? process.env;
+        return json(response, 200, await runFactory(dir, argv, { yes: body.yes === true, bin: await locateFactory({ root, env }), env }));
       }
       if (request.method === "GET" && url.pathname === "/api/board") {
         return json(response, 200, await board());
@@ -1179,6 +1188,12 @@ async function readJson(request, limit = 1_000_000) {
   } catch {
     throw new Error("Request body must be valid JSON.");
   }
+}
+
+// Only this page may POST a command: a JSON body forces a CORS preflight, and a foreign Origin is refused.
+function fromThisPage(request) {
+  const origin = request.headers.origin;
+  return /^application\/json/.test(request.headers["content-type"] ?? "") && !(origin && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin));
 }
 
 function json(response, status, body) {

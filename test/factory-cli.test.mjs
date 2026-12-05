@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { checkItemId, factoryBoard, locateFactory, run } from "../src/factory-cli.mjs";
+import { checkAction, checkItemId, factoryBoard, locateFactory, projectDir, run } from "../src/factory-cli.mjs";
 import { createSoloFactoryServer } from "../src/server.mjs";
 
 // A fake `factory`: echoes its argv as JSON, or plays a canned answer picked by FAKE_MODE.
@@ -92,4 +92,43 @@ test("the server serves the board page and GET /api/factory/board", async (t) =>
   assert.deepEqual(a, b);
   assert.match(await (await fetch(`${base}/board`)).text(), /<script src="\/board.js">/);
   assert.match(await (await fetch(`${base}/board.js`)).text(), /\/api\/factory\/board/);
+});
+
+test("the board's actions are allowlisted and their ids checked", () => {
+  for (const ok of [["backlog", "add", "x; rm -rf /"], ["gate", "commit", "--item", "B-001"], ["promote", "vibe"], ["afk", "resume", "20261205-1"], ["advise", "B-002"], ["release", "tag", "--quick"]]) assert.deepEqual(checkAction(ok), ok);
+  for (const bad of [[], ["unlock"], ["sync"], ["init"], ["backlog", "list"], ["afk", "run", "--yes"], ["status", "--json"], ["advise", "../x"], ["backlog", "cancel", "B-1"], ["gate", "try", "--item"], ["afk", "resume", "-rf"], ["gate", 1]]) assert.throws(() => checkAction(bad), Error, JSON.stringify(bad));
+});
+
+test("only folders in root or root/projects are projects", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "fcli-dir-"));
+  await mkdir(path.join(root, "projects", "app"), { recursive: true });
+  await mkdir(path.join(root, "repo"));
+  assert.equal(await projectDir(root, path.join(root, "projects", "app")), path.join(root, "projects", "app"));
+  assert.equal(await projectDir(root, path.join(root, "repo")), path.join(root, "repo"));
+  for (const bad of [root, path.dirname(root), path.join(root, "projects", "app", "src"), path.join(root, "gone"), undefined]) await assert.rejects(projectDir(root, bad), Error, String(bad));
+});
+
+test("POST /api/factory/run runs an allowed action and passes needs-yes through", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "fcli-run-"));
+  await mkdir(path.join(home, "projects", "app"), { recursive: true });
+  const bin = await fake(home);
+  const factoryEnv = { ...process.env, SOLOFACTORY_FACTORY_BIN: bin };
+  const app = await createSoloFactoryServer({ home, fixtureMode: true, factoryEnv });
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const project = path.join(home, "projects", "app");
+  const call = (body, headers = { "content-type": "application/json" }) => fetch(`${base}/api/factory/run`, { method: "POST", headers, body: JSON.stringify(body) });
+  const ran = await call({ path: project, argv: ["promote", "vibe"], yes: true });
+  assert.equal(ran.status, 200);
+  assert.deepEqual((await ran.json()).data.argv, ["promote", "vibe", "--json", "--yes"]);
+  assert.deepEqual((await (await call({ path: project, argv: ["pace", "x"] })).json()).data.argv, ["pace", "x", "--json"]);
+  assert.equal((await call({ path: project, argv: ["unlock"] })).status, 400);
+  assert.equal((await call({ path: home, argv: ["status"] })).status, 400);
+  assert.equal((await call({ path: project, argv: ["status"] }, { "content-type": "text/plain" })).status, 403);
+  assert.equal((await call({ path: project, argv: ["status"] }, { "content-type": "application/json", origin: "https://evil.example" })).status, 403);
+  factoryEnv.FAKE_MODE = "refuse";
+  const refused = await (await call({ path: project, argv: ["publish"] })).json();
+  assert.equal(refused.code, "needs-yes");
+  assert.equal(refused.error.message, "say yes");
 });
