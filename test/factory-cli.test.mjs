@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { checkAction, checkItemId, factoryBoard, locateFactory, projectDir, run } from "../src/factory-cli.mjs";
 import { createSoloFactoryServer } from "../src/server.mjs";
+import { JobStore } from "../src/store.mjs";
 import { briefMarkdown, COVERAGE_KEYS } from "../src/interview.mjs";
 
 // A fake `factory`: echoes its argv as JSON, or plays a canned answer picked by FAKE_MODE.
@@ -175,10 +176,12 @@ test("POST /api/factory/intake writes the brief outside the repo, proposes, and 
   assert.deepEqual([verb, rest], ["intake", ["--json"]]);
   assert.equal(path.dirname(file), path.join(home, "briefs"));
   assert.equal(await readFile(file, "utf8"), briefMarkdown(BRIEF));
-  await writeFile(path.join(project, ".factory", "draft-brief.json"), "{}");
-  const added = await (await post("/api/factory/intake", { path: project, yes: true })).json();
+  await writeFile(path.join(project, ".factory", "draft-brief.json"), JSON.stringify({ revises: "2026-01-01-abcd1234" }));
+  assert.equal((await post("/api/factory/intake", { path: project, brief: { ...BRIEF, promise: "Other." }, coverage: COMPLETE, yes: true })).status, 409);
+  const added = await (await post("/api/factory/intake", { path: project, brief: BRIEF, coverage: COMPLETE, yes: true })).json();
   assert.deepEqual(added.data.argv, ["intake", file, "--json", "--yes"]);
   await assert.rejects(readFile(path.join(project, ".factory", "draft-brief.json")));
+  assert.deepEqual(JSON.parse(await readFile(path.join(project, ".solofactory", "readded.json"), "utf8")), ["2026-01-01-abcd1234"]);
   assert.equal((await post("/api/factory/intake", { path: project, jobId: "../x" })).status, 400);
   assert.equal((await post("/api/factory/intake", { path: project, jobId: "nope" })).status, 404);
 });
@@ -197,6 +200,23 @@ test("POST /api/factory/migrate asks first, then runs factory init at Vibe", asy
   assert.deepEqual(moved.data.argv, ["init", project, "--target", "web", "--level", "vibe", "--name", "old", "--json"]);
   assert.match(await readFile(path.join(project, ".gitignore"), "utf8"), /^\.solofactory\/$/m);
   assert.equal((await post("/api/factory/migrate", { path: project, yes: true })).status, 409);
+  assert.deepEqual((await post.get("/api/factory/board")).older, []);
+});
+
+test("Re-add sends an unfinished 0.14.0 run's brief through intake and drops it from the board", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "fcli-readd-"));
+  const project = path.join(home, "projects", "old");
+  await mkdir(path.join(project, ".factory"), { recursive: true });
+  await writeFile(path.join(project, ".factory", "config"), "");
+  const store = new JobStore(project);
+  const job = await store.create({ brief: BRIEF, transcript: [], provider: "claude" });
+  await store.writeState({ ...job, state: "failed" });
+  const post = await serve(t, home, { ...process.env, SOLOFACTORY_FACTORY_BIN: await fake(home) });
+  const [older] = (await post.get("/api/factory/board")).older;
+  assert.deepEqual(older.unfinished, [{ jobId: job.id, title: "Pocket Pulse", state: "failed" }]);
+  assert.equal((await post("/api/factory/intake", { path: project, jobId: job.id })).status, 200);
+  assert.equal((await post("/api/factory/intake", { path: project, jobId: job.id, yes: true })).status, 200);
+  assert.deepEqual(JSON.parse(await readFile(path.join(project, ".solofactory", "readded.json"), "utf8")), [job.id]);
   assert.deepEqual((await post.get("/api/factory/board")).older, []);
 });
 

@@ -401,14 +401,6 @@ export async function createSoloFactoryServer(options = {}) {
         const env = options.factoryEnv ?? process.env;
         const bin = await locateFactory({ root, env });
         const id = path.relative(root, dir);
-        if (body.yes === true) {
-          const result = await runFactory(dir, ["intake", file], { yes: true, bin, env });
-          if (result.ok) {
-            if (body.jobId) await markReadded(dir, body.jobId);
-            else await rm(draftFile(dir), { force: true });
-          }
-          return json(response, 200, result);
-        }
         let brief;
         if (body.jobId !== undefined) {
           if (typeof body.jobId !== "string" || !/^[a-z0-9-]+$/.test(body.jobId)) return json(response, 400, { error: "jobId must be a run id." });
@@ -417,6 +409,22 @@ export async function createSoloFactoryServer(options = {}) {
         } else {
           try { brief = validateInterviewResult({ message: "Ready", status: "ready", coverage: body.coverage, brief: body.brief }).brief; }
           catch (error) { return json(response, 400, { error: error.message }); }
+        }
+        if (body.yes === true) {
+          // One brief file per project: a later proposal (another tab, a Re-add) replaces it, so Yes adds only if
+          // the file still holds the brief this Yes was shown for.
+          if ((await readFile(file, "utf8").catch(() => null)) !== briefMarkdown(brief)) return json(response, 409, { error: "Another brief was proposed for this project since. Send this one again to see its items." });
+          const result = await runFactory(dir, ["intake", file], { yes: true, bin, env });
+          if (result.ok) {
+            if (body.jobId) await markReadded(dir, body.jobId);
+            else {
+              // A revised 0.14.0 run's brief now lives in the backlog, so the run leaves the "From 0.14.0" list.
+              const revises = (await readFile(draftFile(dir), "utf8").then(JSON.parse).catch(() => null))?.revises;
+              if (revises) await markReadded(dir, revises);
+              await rm(draftFile(dir), { force: true });
+            }
+          }
+          return json(response, 200, result);
         }
         await mkdir(path.dirname(file), { recursive: true });
         await writeFile(file, briefMarkdown(brief));
@@ -1143,6 +1151,7 @@ async function ignoreLines(dir, lines) {
 const readdedFile = (dir) => path.join(dir, ".solofactory", "readded.json");
 const readReadded = (dir) => readFile(readdedFile(dir), "utf8").then(JSON.parse).catch(() => []);
 async function markReadded(dir, jobId) {
+  await mkdir(path.dirname(readdedFile(dir)), { recursive: true });
   await writeFile(readdedFile(dir), JSON.stringify([...new Set([...(await readReadded(dir)), jobId])]));
 }
 

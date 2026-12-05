@@ -1828,7 +1828,8 @@ class Live extends Component {
     }
     state.queueAnyway = null;
     const project = state.projects?.find((p) => p.id === state.project);
-    if (project?.factory && !state.revises) return this.intake(project);
+    // A factory project never queues a 0.14.0 run, a revised one included: its brief goes through intake.
+    if (project?.factory) return this.intake(project);
     const body = { ...this.ai(), transcript: state.messages, coverage: state.guide.coverage, brief: state.guide.brief, ...(state.revises && { revises: state.revises, replaces: state.replaces }) };
     try { await api("/api/jobs", { method: "POST", body }); }
     catch (error) {
@@ -1855,7 +1856,7 @@ class Live extends Component {
     if (!confirm("Add these " + items.length + " item(s) to " + project.name + "'s backlog?\n\n" + items.join("\n"))) return;
     const added = await api("/api/factory/intake", { method: "POST", body: { ...payload, yes: true } });
     if (!added.ok) return this.showInfo("factory intake said " + (added.error?.code ?? "error"), added.error?.message ?? "No message.");
-    this.showInfo("Added to the backlog", (added.data?.added ?? []).length + " item(s) added. Build them from the board (/board.html).");
+    this.showInfo("Added to the backlog", (added.data?.added ?? []).length + " item(s) added. Build them from the board (/board).");
     await this.loadDraft();
     await this.refresh();
   }
