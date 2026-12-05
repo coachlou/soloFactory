@@ -1827,6 +1827,9 @@ class Live extends Component {
       }
     }
     state.queueAnyway = null;
+    const project = state.projects?.find((p) => p.id === state.project);
+    // A factory project never queues a 0.14.0 run, a revised one included: its brief goes through intake.
+    if (project?.factory) return this.intake(project);
     const body = { ...this.ai(), transcript: state.messages, coverage: state.guide.coverage, brief: state.guide.brief, ...(state.revises && { revises: state.revises, replaces: state.replaces }) };
     try { await api("/api/jobs", { method: "POST", body }); }
     catch (error) {
@@ -1836,6 +1839,24 @@ class Live extends Component {
     }
     state.amendment = null;
     this.setState({ viewer: "", viewerEdit: false, docEdits: {}, docAdds: {}, panel: "run" });
+    await this.loadDraft();
+    await this.refresh();
+  }
+
+  // A BigFactory project (spec §3 G3): `factory intake` splits the ready brief into backlog items with checks. It
+  // only proposes; the items land on the owner's yes, from the same brief file, and the board takes it from there.
+  async intake(project) {
+    const payload = { path: project.path, coverage: state.guide.coverage, brief: state.guide.brief };
+    this.showInfo("Splitting the brief", "factory intake is reading the brief and proposing backlog items. This takes a few minutes.");
+    const r = await api("/api/factory/intake", { method: "POST", body: payload });
+    if (!r.ok) return this.showInfo("factory intake said " + (r.error?.code ?? "error"), r.error?.message ?? "No message.");
+    const items = (r.data?.proposed ?? []).map((i) => i.n + ". " + i.title + " (" + (i.size ?? "?") + ")" + (i.checks?.length ? "\n   checks: " + i.checks.join("; ") : ""));
+    this.setState({ info: null });
+    if (!items.length) return this.showInfo("Nothing proposed", "factory intake proposed no items for this brief. Change the brief and send again.");
+    if (!confirm("Add these " + items.length + " item(s) to " + project.name + "'s backlog?\n\n" + items.join("\n"))) return;
+    const added = await api("/api/factory/intake", { method: "POST", body: { ...payload, yes: true } });
+    if (!added.ok) return this.showInfo("factory intake said " + (added.error?.code ?? "error"), added.error?.message ?? "No message.");
+    this.showInfo("Added to the backlog", (added.data?.added ?? []).length + " item(s) added. Build them from the board (/board).");
     await this.loadDraft();
     await this.refresh();
   }

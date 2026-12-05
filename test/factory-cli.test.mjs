@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { checkAction, checkItemId, factoryBoard, locateFactory, projectDir, run } from "../src/factory-cli.mjs";
 import { createSoloFactoryServer } from "../src/server.mjs";
+import { JobStore } from "../src/store.mjs";
+import { briefMarkdown, COVERAGE_KEYS } from "../src/interview.mjs";
 
 // A fake `factory`: echoes its argv as JSON, or plays a canned answer picked by FAKE_MODE.
 async function fake(dir, name = "factory") {
@@ -15,6 +17,7 @@ case "$FAKE_MODE" in
   junk) echo 'Traceback: boom' >&2; exit 1 ;;
   nopython) echo 'env: python3: No such file or directory' >&2; exit 127 ;;
 esac
+if [ "$1" = init ]; then mkdir -p "$2/.factory" && touch "$2/.factory/config"; fi
 if [ "$1" = status ]; then
   echo "{\\"folder\\": \\"$3\\", \\"version\\": \\"2.0.0 test\\", \\"projects\\": [{\\"name\\": \\"$(basename "$3")\\", \\"behind\\": 0}]}"
   exit 0
@@ -131,4 +134,101 @@ test("POST /api/factory/run runs an allowed action and passes needs-yes through"
   const refused = await (await call({ path: project, argv: ["publish"] })).json();
   assert.equal(refused.code, "needs-yes");
   assert.equal(refused.error.message, "say yes");
+});
+
+const BRIEF = {
+  workingName: "Pocket Pulse", promise: "Tracks one daily signal.", primaryUser: "A solo consultant.", problem: "Signals are scattered.",
+  currentAlternative: "A paper note.", businessModel: "Personal tool", usage: "Daily", visualDirection: "Calm", deployment: "Local",
+  coreWorkflow: ["Open the app", "Record today's score"], mustHaves: ["Add an entry"], nonGoals: ["Teams"], dataAndAccess: ["Local data"],
+  integrations: ["None"], acceptanceScenarios: ["A user records a score and sees it in the recent list."], constraints: ["Keyboard accessible"], later: [],
+};
+const COMPLETE = Object.fromEntries(COVERAGE_KEYS.map((key) => [key, "complete"]));
+
+test("briefMarkdown renders the brief's sections in a fixed order and skips empty ones", () => {
+  const md = briefMarkdown(BRIEF);
+  assert.match(md, /^# Pocket Pulse\n\n## Promise\n\nTracks one daily signal\.\n/);
+  assert.match(md, /## Must-haves\n\n- Add an entry\n\n## Acceptance scenarios\n\n- A user records/);
+  assert.doesNotMatch(md, /## Later/);
+  assert.equal(md, briefMarkdown({ ...BRIEF }));
+});
+
+async function serve(t, home, factoryEnv) {
+  const app = await createSoloFactoryServer({ home, fixtureMode: true, factoryEnv });
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => app.close());
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const post = (route, body) => fetch(`${base}${route}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  post.get = (route) => fetch(`${base}${route}`).then((r) => r.json());
+  return post;
+}
+
+test("POST /api/factory/intake writes the brief outside the repo, proposes, and adds only on yes", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "fcli-intake-"));
+  const project = path.join(home, "projects", "app");
+  await mkdir(project, { recursive: true });
+  const post = await serve(t, home, { ...process.env, SOLOFACTORY_FACTORY_BIN: await fake(home) });
+  assert.equal((await post("/api/factory/intake", { path: project, brief: BRIEF, coverage: COMPLETE })).status, 409);
+  await mkdir(path.join(project, ".factory"));
+  await writeFile(path.join(project, ".factory", "config"), "");
+  assert.equal((await post("/api/factory/intake", { path: project, brief: BRIEF, coverage: { ...COMPLETE, visual: "partial" } })).status, 400);
+  const proposed = await (await post("/api/factory/intake", { path: project, brief: BRIEF, coverage: COMPLETE })).json();
+  const [verb, file, ...rest] = proposed.data.argv;
+  assert.deepEqual([verb, rest], ["intake", ["--json"]]);
+  assert.equal(path.dirname(file), path.join(home, "briefs"));
+  assert.equal(await readFile(file, "utf8"), briefMarkdown(BRIEF));
+  await writeFile(path.join(project, ".factory", "draft-brief.json"), JSON.stringify({ revises: "2026-01-01-abcd1234" }));
+  assert.equal((await post("/api/factory/intake", { path: project, brief: { ...BRIEF, promise: "Other." }, coverage: COMPLETE, yes: true })).status, 409);
+  const added = await (await post("/api/factory/intake", { path: project, brief: BRIEF, coverage: COMPLETE, yes: true })).json();
+  assert.deepEqual(added.data.argv, ["intake", file, "--json", "--yes"]);
+  await assert.rejects(readFile(path.join(project, ".factory", "draft-brief.json")));
+  assert.deepEqual(JSON.parse(await readFile(path.join(project, ".solofactory", "readded.json"), "utf8")), ["2026-01-01-abcd1234"]);
+  assert.equal((await post("/api/factory/intake", { path: project, jobId: "../x" })).status, 400);
+  await post("/api/projects/select", { id: "projects/app" });
+  assert.equal((await (await post("/api/jobs", { provider: "fixture", brief: BRIEF, coverage: COMPLETE, transcript: [] })).json()).code, "factory_project");
+  assert.equal((await post("/api/factory/intake", { path: project, jobId: "nope" })).status, 404);
+});
+
+test("POST /api/factory/migrate asks first, then runs factory init at Vibe", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "fcli-migrate-"));
+  const project = path.join(home, "projects", "old");
+  await mkdir(path.join(project, ".solofactory"), { recursive: true });
+  const post = await serve(t, home, { ...process.env, SOLOFACTORY_FACTORY_BIN: await fake(home) });
+  assert.deepEqual((await post.get("/api/factory/board")).older, [{ path: project, name: "old", migrated: false, running: false, unfinished: [] }]);
+  const asked = await (await post("/api/factory/migrate", { path: project })).json();
+  assert.equal(asked.code, "needs-yes");
+  assert.ok(asked.error.files.length);
+  await assert.rejects(readFile(path.join(project, ".factory", "config")));
+  const moved = await (await post("/api/factory/migrate", { path: project, yes: true })).json();
+  assert.deepEqual(moved.data.argv, ["init", project, "--target", "web", "--level", "vibe", "--name", "old", "--json"]);
+  assert.match(await readFile(path.join(project, ".gitignore"), "utf8"), /^\.solofactory\/$/m);
+  assert.equal((await post("/api/factory/migrate", { path: project, yes: true })).status, 409);
+  assert.deepEqual((await post.get("/api/factory/board")).older, []);
+});
+
+test("Re-add sends an unfinished 0.14.0 run's brief through intake and drops it from the board", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "fcli-readd-"));
+  const project = path.join(home, "projects", "old");
+  await mkdir(path.join(project, ".factory"), { recursive: true });
+  await writeFile(path.join(project, ".factory", "config"), "");
+  const store = new JobStore(project);
+  const job = await store.create({ brief: BRIEF, transcript: [], provider: "claude" });
+  await store.writeState({ ...job, state: "failed" });
+  const post = await serve(t, home, { ...process.env, SOLOFACTORY_FACTORY_BIN: await fake(home) });
+  const [older] = (await post.get("/api/factory/board")).older;
+  assert.deepEqual(older.unfinished, [{ jobId: job.id, title: "Pocket Pulse", state: "failed" }]);
+  assert.equal((await post("/api/factory/intake", { path: project, jobId: job.id })).status, 200);
+  assert.equal((await post("/api/factory/intake", { path: project, jobId: job.id, yes: true })).status, 200);
+  assert.deepEqual(JSON.parse(await readFile(path.join(project, ".solofactory", "readded.json"), "utf8")), [job.id]);
+  assert.deepEqual((await post.get("/api/factory/board")).older, []);
+});
+
+test("POST /api/projects scaffolds a new project with factory init and commits it", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "fcli-new-"));
+  const post = await serve(t, home, { ...process.env, SOLOFACTORY_FACTORY_BIN: await fake(home) });
+  assert.equal((await post("/api/projects", { name: "My App" })).status, 200);
+  const dir = path.join(home, "projects", "my-app");
+  await readFile(path.join(dir, ".factory", "config"));
+  await assert.rejects(readFile(path.join(dir, ".solofactory", "jobs.json")));
+  const { execFileSync } = await import("node:child_process");
+  assert.match(execFileSync("git", ["log", "--format=%s"], { cwd: dir, encoding: "utf8" }), /^factory: init$/m);
 });

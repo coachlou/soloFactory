@@ -23,9 +23,10 @@ function dialog(title, lines, yesLabel) {
 const pre = (text) => el("pre", { textContent: text });
 const command = (argv) => `factory ${argv.map((a) => (/^[\w./:@=-]+$/.test(a) ? a : JSON.stringify(a))).join(" ")}`;
 
-async function post(project, argv, yes) {
+const post = (project, argv, yes) => call("/api/factory/run", { path: project.path, argv, yes });
+async function call(url, payload) {
   try {
-    const r = await fetch("/api/factory/run", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: project.path, argv, yes }) });
+    const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
     const body = await r.json();
     return r.ok ? body : { ok: false, error: { code: `http-${r.status}`, message: body.error ?? `The server answered ${r.status}.` } };
   } catch (e) { return { ok: false, error: { code: "unreachable", message: `SoloFactory is not reachable: ${e.message}` } }; }
@@ -172,9 +173,45 @@ function detail(project, st) {
     ...section("Counts", Object.keys(st.counts ?? {}).length ? [el("div", { textContent: Object.entries(st.counts).map(([k, v]) => `${k} ${v}`).join(" · ") })] : []));
 }
 
+// ---------- SoloFactory 0.14.0 projects (spec §4c) ----------
+
+// factory intake proposes items; only Yes adds them, from the same brief file. Shared with the interview page.
+async function intake(payload, label) {
+  if (working) return dialog("One at a time", [`${working} is still running.`]);
+  working = `${label}: factory intake is reading the brief (a few minutes)`; render();
+  const r = await call("/api/factory/intake", payload).finally(() => { working = null; });
+  poll();
+  if (!r.ok) return dialog(`factory intake said ${r.error?.code ?? "error"}`, [r.error?.message ?? "No message."]);
+  const items = (r.data?.proposed ?? []).map((i) => el("div", { textContent: `${i.n}. ${i.title} (${i.size ?? "?"})${i.after?.length ? ` after ${i.after.join(", ")}` : ""}` }, ...(i.checks ?? []).map((c) => el("div", { className: "muted", textContent: `   check: ${c}` }))));
+  if (!(await dialog(`${label}: ${items.length} item(s) proposed`, items.length ? items : ["Nothing proposed."], items.length ? "Yes, add them" : null))) return;
+  const added = await call("/api/factory/intake", { ...payload, yes: true });
+  poll();
+  await dialog(added.ok ? "Added to the backlog" : `factory intake said ${added.error?.code ?? "error"}`, added.ok ? (added.data?.added ?? []).map((a) => `${a.id ?? ""} ${a.title ?? ""}`) : [added.error?.message ?? "No message."]);
+}
+
+async function migrate(o) {
+  const r = await call("/api/factory/migrate", { path: o.path });
+  const e = r.error ?? {};
+  if (e.code !== "needs-yes") return dialog("Could not move it", [e.message ?? "No message."]);
+  if (!(await dialog(`Move ${o.name} to BigFactory`, [e.message, pre(e.files.join("\n"))], "Yes, move it"))) return;
+  const done = await call("/api/factory/migrate", { path: o.path, yes: true });
+  poll();
+  await dialog(done.ok ? `${o.name} is on BigFactory` : `factory init said ${done.error?.code ?? "error"}`, [done.ok ? "Review and commit the new files when you are ready. Its unfinished 0.14.0 runs can be re-added below." : done.error?.message ?? "No message."]);
+}
+
+function olderCard(o) {
+  return el("div", { className: "card" },
+    el("b", { textContent: o.name }), o.migrated ? badge("on BigFactory") : null,
+    o.migrated ? null : el("div", { className: "actions" }, o.running
+      ? el("span", { className: "muted", textContent: "A 0.14.0 run is running or queued here. Let it finish or stop it on the main page first." })
+      : button("Move to BigFactory", () => migrate(o))),
+    ...(o.unfinished ?? []).map((u) => el("div", { className: "item" }, el("code", { textContent: u.jobId }), ` ${u.title ?? ""}`, badge(u.state),
+      o.migrated ? button("Re-add", () => intake({ path: o.path, jobId: u.jobId }, `Re-add ${u.title ?? u.jobId}`)) : null)));
+}
+
 // ---------- polling ----------
 
-let board = null, selected = null, status = null;
+let board = null, selected = null, status = null, working = null;
 function select(path) { selected = path; status = null; render(); poll(); }
 
 function render() {
@@ -182,11 +219,13 @@ function render() {
   const needs = document.getElementById("needs"), projects = document.getElementById("projects"), info = document.getElementById("detail");
   if (!board) return;
   meta.textContent = board.version ? `factory ${board.version} · updated ${new Date().toLocaleTimeString()}` : "factory CLI not reached";
-  problem.replaceChildren(...(board.problem ? [el("div", { className: "problem", textContent: board.problem })] : []));
+  problem.replaceChildren(...(board.problem ? [el("div", { className: "problem", textContent: board.problem })] : []), ...(working ? [el("div", { className: "card", textContent: working })] : []));
   const cards = board.projects.flatMap((p) => (p.status?.needs_you ?? []).map((n) => needsCard(p, n)));
   needs.replaceChildren(...(cards.length ? cards : [el("div", { className: "muted", textContent: "Nothing is waiting on you." })]));
   projects.replaceChildren(...(board.projects.length ? board.projects.map(projectRow)
-    : [el("div", { className: "muted", textContent: "No BigFactory projects yet. A project shows here once it has .factory/config (factory init). Projects from SoloFactory 0.14.0 stay on the main page." })]));
+    : [el("div", { className: "muted", textContent: "No BigFactory projects yet. New projects start on BigFactory; move a 0.14.0 project below." })]));
+  const older = board.older ?? [];
+  document.getElementById("older").replaceChildren(...(older.length ? older.map(olderCard) : [el("div", { className: "muted", textContent: "No 0.14.0 projects left to move." })]));
   const project = board.projects.find((p) => p.path === selected);
   // Leave the detail alone while the user types in it; the next poll catches up.
   if (info.contains(document.activeElement) && document.activeElement.matches("input, select")) return;
