@@ -32,7 +32,7 @@ test("hub page, docs, tests and a version-only package.json change are patch-saf
 });
 
 test("anything the engine, Guide, installer or update path reads sends the release to the full lane", () => {
-  for (const file of ["src/factory-cli.mjs", "src/server.mjs", "skills/factory-guide.md", "distro/run.sh", "docs/INSTALL.md",
+  for (const file of ["src/factory.mjs", "src/server.mjs", "skills/factory-guide.md", "distro/run.sh", "docs/INSTALL.md",
     "templates/aai/instructions.md", "scripts/hooks/pre-push", ".github/workflows/test.yml", "smoke/briefs/x.json", "distro/INSTALL.md"]) {
     const problem = laneGateProblem({ ...base, changes: [...base.changes, { status: "M", file }] });
     assert.match(problem, new RegExp(file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), file);
@@ -52,7 +52,7 @@ test("package.json may change only its version", () => {
 });
 
 test("quiet for a minor or major release, a tagged version, or no tags (CI)", () => {
-  const risky = [...base.changes, { status: "M", file: "src/factory-cli.mjs" }];
+  const risky = [...base.changes, { status: "M", file: "src/factory.mjs" }];
   assert.equal(laneGateProblem({ ...base, version: "0.14.0", changes: risky }), null);
   assert.equal(laneGateProblem({ ...base, version: "0.13.0", changes: risky }), null);
   assert.equal(laneGateProblem({ ...base, latestTag: "v0.13.1", changes: risky }), null);

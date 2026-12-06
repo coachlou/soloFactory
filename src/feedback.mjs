@@ -1,15 +1,7 @@
 // Feedback reporting: pure report/fingerprint builders. The allowlist in
 // buildDiagnostics is the privacy boundary; scrub() is defense in depth only.
+import { FactoryError } from "./factory.mjs";
 import { CREDENTIAL_PATTERNS } from "./credentials.mjs";
-
-// An Error with a stable code the API returns as { error, code }.
-export class FactoryError extends Error {
-  constructor(code, message, details = {}) {
-    super(message);
-    this.code = code;
-    this.details = details;
-  }
-}
 
 export const ALLOWED_EVENTS = Object.freeze([
   "job.created", "job.failed", "job.interrupted", "job.cancelled", "job.resumed", "job.completed",

@@ -36,7 +36,7 @@ test("validateProfiles refuses built-in names, duplicates and missing models", (
     assert.throws(() => validateProfiles(bad), (error) => error.status === 400);
 });
 
-test("custom profiles save to the factory home", async (t) => {
+test("custom profiles save to the factory home, and a new run keeps its profile's models", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "solo-factory-profiles-"));
   const app = await createSoloFactoryServer({ home, fixtureMode: true });
   await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
@@ -54,6 +54,13 @@ test("custom profiles save to the factory home", async (t) => {
   assert.deepEqual(JSON.parse(await readFile(path.join(home, "profiles.json"), "utf8")).custom, saved.body.custom);
   assert.deepEqual((await call("GET", "/api/config")).body.profiles.custom, saved.body.custom);
 
+  const transcript = [{ role: "assistant", content: config.opening.message }, { role: "user", content: "A daily tracker." }];
+  const guide = (await call("POST", "/api/interview/turn", { provider: "fixture", messages: transcript })).body;
+  const run = { provider: "fixture", transcript, coverage: guide.coverage, brief: guide.brief };
+  assert.equal((await call("POST", "/api/jobs", { ...run, models: { guide: { model: "opus", effort: "max" } } })).status, 400, "a half profile is refused");
+  const job = await call("POST", "/api/jobs", { ...run, models: codexModels });
+  assert.equal(job.status, 202);
+  assert.deepEqual(job.body.job.models, codexModels);
 });
 
 // The hub's profile helpers, run from the page source like the other hub tests.

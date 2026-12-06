@@ -55,10 +55,9 @@ export function createUpdateRunner({ root, home, appRoot, current, busy, newer, 
     if (!available) return { status: 409, error: "Update now works only in an installed SoloFactory folder. Use the copy prompt instead." };
     if (running) return { status: 409, error: "An update is already running." };
     if (!["claude", "codex"].includes(provider)) return { status: 400, error: "Choose Claude or Codex to run the update." };
+    const reason = busy();
+    if (reason) return { status: 409, error: reason };
     running = true; // before any await, so a second click or a new run can't slip in meanwhile
-    let reason;
-    try { reason = await busy(); } catch (error) { running = false; throw error; }
-    if (reason) { running = false; return { status: 409, error: reason }; }
     let record;
     try {
       const latest = await newer();

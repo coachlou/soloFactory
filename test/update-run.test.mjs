@@ -31,7 +31,7 @@ test("Update now refuses outside an install, while busy, with an unknown provide
     const dev = await mkdtemp(path.join(os.tmpdir(), "sf-dev-"));
     assert.equal((await createUpdateRunner({ ...base, root: dev }).start("claude")).status, 409);
     assert.equal((await createUpdateRunner(base).start("bash")).status, 400);
-    const busy = await createUpdateRunner({ ...base, busy: async () => "Something is building." }).start("claude");
+    const busy = await createUpdateRunner({ ...base, busy: () => "Something is building." }).start("claude");
     assert.deepEqual([busy.status, busy.error], [409, "Something is building."]);
     const none = createUpdateRunner({ ...base, newer: async () => null });
     assert.equal((await none.start("codex")).status, 409);
@@ -84,7 +84,7 @@ test("a changed app version restarts; an unchanged one records a failure and doe
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("the route needs a JSON POST from this machine and blocks factory actions while updating", async () => {
+test("the route needs a JSON POST from this machine and blocks new runs while updating", async () => {
   const root = await installed();
   let release;
   const app = await createSoloFactoryServer({ root, home: path.join(root, "home"), updateCheck: true, fetch: reply("99.0.0"), updateAgent: () => new Promise((resolve) => { release = () => resolve({ code: 1, message: "stopped" }); }), onUpdated: () => assert.fail("restarted") });
@@ -98,28 +98,12 @@ test("the route needs a JSON POST from this machine and blocks factory actions w
     const started = await post("/api/update/run", { provider: "claude" });
     assert.equal(started.status, 202);
     assert.equal((await started.json()).update.to, "99.0.0");
-    const job = await post("/api/factory/run", { action: "next", path: root });
+    const job = await post("/api/jobs", { brief: "x" });
     assert.equal(job.status, 409);
     assert.match((await job.json()).error, /updating/);
     release();
     await app.updateSettled();
     assert.equal((await fetch(url + "/api/update/run").then((r) => r.json())).last.state, "failed");
-  } finally {
-    await app.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Update now waits while any project has a live AFK run", async () => {
-  const root = await installed();
-  const bin = path.join(root, "factory");
-  await writeFile(bin, `#!/bin/sh\necho '{"folder": "x", "version": "2.0.0 test", "projects": [{"name": "a", "worktrees": [{"afk": true}]}]}'\n`, { mode: 0o755 });
-  const app = await createSoloFactoryServer({ root, home: path.join(root, "home"), updateCheck: true, fetch: reply("99.0.0"), factoryEnv: { SOLOFACTORY_FACTORY_BIN: bin }, updateAgent: () => assert.fail("agent ran") });
-  try {
-    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
-    const response = await fetch(`http://127.0.0.1:${app.server.address().port}/api/update/run`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider: "claude" }) });
-    assert.equal(response.status, 409);
-    assert.match((await response.json()).error, /AFK/);
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });

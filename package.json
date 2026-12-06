@@ -8,6 +8,7 @@
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
     "test": "node --test test/*.test.mjs",
+    "test:e2e": "node test/e2e.test.mjs",
     "pretest": "bash scripts/build-distro.sh --check",
     "distro": "bash scripts/build-distro.sh",
     "tidy": "node scripts/tidy.mjs",
