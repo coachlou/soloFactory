@@ -1410,13 +1410,19 @@ class Live extends Component {
       state.projects = projects.projects;
       state.project = projects.active;
       state.board = projects;
-      // ponytail: 0.14.0 runs are no longer driven here; the board (Move, then Re-add) takes them over.
-      state.jobs = []; state.work = null;
-      state.backup = await api("/api/projects/backup").catch(() => null);
+      [state.jobs, state.work, state.backup] = await Promise.all([api("/api/jobs").then((r) => r.jobs), api("/api/board").catch(() => null), api("/api/projects/backup").catch(() => null)]);
       const notices = notifyTransitions(this.seenJobs ?? null, state.jobs);
       this.seenJobs = state.jobs;
       if (document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") for (const n of notices) new Notification(n.title, { body: n.body });
       this.sync();
+      // The shown run's events and spend feed the Q&A, the activity list and the recovery box.
+      const r = this.shownRun();
+      if (r?.jobId) {
+        const [detail, telemetry] = await Promise.all([api(`/api/jobs/${r.jobId}`).catch(() => null), api(`/api/jobs/${r.jobId}/telemetry`).catch(() => null)]);
+        if (detail?.job) { this.det = { jobId: r.jobId, job: detail.job, events: detail.events ?? [], telemetry }; this.setState({}); }
+      }
+      const shipped = this.state.panel === "app" ? state.jobs.find((job) => job.state === "completed" && job.deployment?.status === "live") : null;
+      if (shipped) { const tel = await api(`/api/jobs/${shipped.id}/telemetry`).catch(() => null); this.appTel = { jobId: shipped.id, app: tel?.app ?? null }; this.setState({}); }
     } finally { this.polling = false; }
   }
 
@@ -1485,7 +1491,7 @@ class Live extends Component {
       proofs: (ev.proofs || []).map((p) => ({ text: `${p.gate}${p.feature ? ` (${p.feature})` : ""}: ${p.status}${p.message ? `. ${p.message}` : ""}`,
         color: p.status === "failed" ? "var(--red-text)" : "var(--text1)" })),
       proofsNone: ev.proofs ? "" : NONE,
-      logs: [],
+      logs: (ev.logs || []).map((name) => ({ name, href: `/api/jobs/${encodeURIComponent(r.jobId)}/logs/${encodeURIComponent(name)}` })),
       logsNone: ev.logs ? "" : NONE,
       deployChecks: ev.deployChecks || NONE,
       risks: (ev.risks || []).map((risk) => risk.why),
@@ -1516,7 +1522,7 @@ class Live extends Component {
       label: item.label, act: () => note.trim() ? send("waive-proof", { proof: item.proof, reason: note }) : this.showInfo(item.label, "Write why in the note box first. It is recorded as the reason."),
     }));
     const prior = parked ? previousReleaseNote(job) : null;
-    if (prior?.relaunch) acts.push({ ...BTN.plain, label: prior.label, act: () => this.toBoard().catch(showError) });
+    if (prior?.relaunch) acts.push({ ...BTN.plain, label: prior.label, act: () => api(`/api/jobs/${r.jobId}/dismiss`, { method: "POST", body: {} }).then(() => api(`/api/jobs/${prior.relaunch}/relaunch`, { method: "POST", body: {} })).then(() => this.refresh()).catch(showError) });
     const lists = [];
     if (phase?.status === "plan_failed" && phase.planBlockers?.length) lists.push({ title: "Plan review blockers", rows: phase.planBlockers });
     if (phase?.plan) lists.push({ title: "Repair features", rows: phase.plan.slices.map((slice) => `${phase.done.includes(slice.id) ? "Verified" : phase.current === slice.id ? "Current" : "Pending"}: ${slice.title}`) });
@@ -1533,7 +1539,15 @@ class Live extends Component {
       note, onNote: (e) => this.setState({ recovNotes: { ...notes, [r.jobId]: e.target.value } }),
       canInput: Boolean(actionable),
       // Owner-added specs join the run's inputs; the next plan, review or Resume sees them.
-      addInput: () => this.toBoard(),
+      addInput: () => pickFiles("", true, async (files) => {
+        for (const chosen of files) {
+          const response = await fetch(`/api/jobs/${r.jobId}/inputs?name=${encodeURIComponent(chosen.name)}`, { method: "POST", body: chosen });
+          const body = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(body.error || `Upload failed with HTTP ${response.status}.`);
+        }
+        this.showInfo("Added to this run", `${plural(files.length, "file")} added. The next plan, review or Resume reads ${files.length === 1 ? "it" : "them"}.`);
+        await this.refresh();
+      }),
       usage: usage ? `Repair attempts used: This feature: ${usage.feature[0]} of ${usage.feature[1]} · Plan: ${usage.plan[0]} of ${usage.plan[1]}` : "",
     };
   }
@@ -1544,7 +1558,7 @@ class Live extends Component {
     const pending = state.amendment;
     return {
       note: blocked ? `${next.reason} ${phase.corrections ?? 0} automatic correction${phase.corrections === 1 ? "" : "s"} used; no repairs have started.` : next.alternatives.find((item) => item.action === "amend-plan").reason,
-      packet: "", packetLabel: blocked ? "Download plan help packet" : "Download plan packet for a replacement",
+      packet: `/api/jobs/${r.jobId}/recovery-plan-packet`, packetLabel: blocked ? "Download plan help packet" : "Download plan packet for a replacement",
       status: pending ? pending.error || `${pending.name} (${pending.size.toLocaleString()} bytes) will be reviewed once, for recovery phase ${phase.id}.` : "No file selected.",
       statusColor: pending?.error ? "var(--red-text)" : "var(--muted)",
       off: !pending?.plan, opacity: pending?.plan ? "1" : "0.45",
@@ -1561,7 +1575,8 @@ class Live extends Component {
       }),
       submit: async () => {
         if (!pending?.plan) return;
-        state.amendment = null; this.toBoard();
+        try { await api(`/api/jobs/${r.jobId}/recovery-review`, { method: "POST", body: { phaseId: pending.phaseId, plan: pending.plan } }); state.amendment = null; await this.refresh(); }
+        catch (error) { pending.error = error.message; this.setState({}); showError(error); }
       },
     };
   }
@@ -1681,11 +1696,8 @@ class Live extends Component {
     };
   }
 
-  post() { return this.toBoard(); }
-
-  // Resume, retry, restart and revise of an old 0.14.0 run all go through the board now.
-  toBoard() {
-    this.showInfo("Continue this run on the board", "Old 0.14.0 runs are picked up by the factory CLI: open the board (/board), Move this project, then Re-add the run.");
+  post(r, action, body = {}) {
+    return api(`/api/jobs/${r.jobId}/${action}`, { method: "POST", body }).then(() => this.refresh()).catch(showError);
   }
 
   // The server's continuation policy decides: nextAction?.action !== "resume" means Resume would not move it.
@@ -1701,7 +1713,7 @@ class Live extends Component {
 
   async reviseRun(r) {
     const draft = (await api("/api/interview/draft", { allow: [404] }).catch(() => null))?.draft;
-    if (draft?.revises !== r.jobId) return this.toBoard();
+    if (draft?.revises !== r.jobId) await api(`/api/jobs/${r.jobId}/revise`, { method: "POST", body: {} });
     await this.loadDraft();
     this.setState({ viewer: r.title, viewerEdit: true });
   }
@@ -1714,7 +1726,10 @@ class Live extends Component {
 
   // The recovery packet goes to the clipboard; the recovery-plan-packet downloads from the recovery box.
   async copyPacket(r) {
-    return this.toBoard();
+    const response = await fetch(`/api/jobs/${r.jobId}/recovery-packet`);
+    if (!response.ok) throw new Error(`Recovery packet failed with HTTP ${response.status}.`);
+    await navigator.clipboard.writeText(await response.text());
+    this.showInfo("Copy recovery packet", "Copied. Paste it into Claude Code or Codex for help.");
   }
 
   wire(c, r) {
@@ -1815,8 +1830,17 @@ class Live extends Component {
     const project = state.projects?.find((p) => p.id === state.project);
     // A factory project never queues a 0.14.0 run, a revised one included: its brief goes through intake.
     if (project?.factory) return this.intake(project);
-    // ponytail: no 0.14.0 runs start any more; an old-layout project moves to the factory first.
-    this.showInfo("Move this project first", "New runs go through the factory CLI. Open the board (/board) and Move this project, then send the brief again.");
+    const body = { ...this.ai(), transcript: state.messages, coverage: state.guide.coverage, brief: state.guide.brief, ...(state.revises && { revises: state.revises, replaces: state.replaces }) };
+    try { await api("/api/jobs", { method: "POST", body }); }
+    catch (error) {
+      if (error.body?.code !== "revise_blocker_changed") throw error;
+      state.replaces = error.body.replaces;
+      await api("/api/jobs", { method: "POST", body: { ...body, replaces: state.replaces } });
+    }
+    state.amendment = null;
+    this.setState({ viewer: "", viewerEdit: false, docEdits: {}, docAdds: {}, panel: "run" });
+    await this.loadDraft();
+    await this.refresh();
   }
 
   // A BigFactory project (spec §3 G3): `factory intake` splits the ready brief into backlog items with checks. It
@@ -2002,6 +2026,8 @@ class Live extends Component {
     }
     for (const g of v.groups) for (const it of g.items) if (it.queued) { it.up = () => { if (!it.noUp) move(it.rid, "up"); }; it.down = () => { if (!it.noDown) move(it.rid, "down"); }; }
     if (v.run.stops) for (const stop of v.run.stops) stop.canRestart = false;
+    const board = state.board;
+    if (board) v.slots = (board.activeRuns?.length ?? 0) + " of " + board.maxActiveRuns + " build slots in use";
     for (const link of v.railLinks) {
       if (link.label === "Manual") link.act = () => { this.setState({ navOpen: false }); window.open("/manual", "_blank"); };
       else if (link.label === "Feedback") link.act = () => this.openFeedback("improvement");
@@ -2014,7 +2040,7 @@ class Live extends Component {
     v.nav.hint = this.upd ? "Update available" : "";
     v.fb = this.feedbackVals();
     // A run of this project building while another run is shown: say so, with a way to look at it.
-    const busyId = null;
+    const busyId = state.board?.busyJobId;
     const busyRun = busyId && this.state.runs.find((r) => r.jobId === busyId && r.pid === this.state.pid);
     const shownId = this.shownRun()?.jobId;
     v.bg = busyRun && busyRun.jobId !== shownId

@@ -1,11 +1,3 @@
-## 1.0.0: BigFactory edition (2026-12-06)
-
-Major release. SoloFactory is now a UI over BigFactory's `factory` CLI: the Guide writes the brief, the CLI builds it, and the Board shows the run. The 0.14.0 build engine is deleted (PR 4). For Lou only; members stay on 0.14.0 through the frozen library install.
-- Requirements: Python 3.9+ and the `factory` CLI. With no CLI, creating a project fails with a plain message and creates nothing; there is no 0.14.0 fallback.
-- Older projects: Move, then Re-add on the Board. Resume, Retry and Restart on an old run route there.
-- Backup to GitHub no longer pushes by itself after a release.
-- Docs: README (intro, requirements, Start, model settings scoped to the Guide, operational boundaries; engine sections removed), INSTALL (*It needs BigFactory's factory CLI*, Python and factory CLI required, *If they were below 1.0.0* note), manual header 1.0.
-
 ## 0.14.0: start check, run evidence, Guide discovery style (2026-11-24)
 
 Minor release from the vibe pilot adoption spec v2 (items 1-4, 6; item 5, the quick-fix lane, stays deferred). A crash on launch is caught by a start check before deploy and repaired like any gate, a stopped run says in plain words why, a finished run shows *What this run did* and *How do you know it works?*, a risk line flags changed dependencies and deleted files (information only), the hub can notify the owner from a background tab, the Guide interviews in a new discovery style, the Guide chat box wraps, grows and can be resized, and later fixes can ship as patch releases (0.14.1 and on) through a new patch lane. Upgrades from 0.13.0 use the same safe update (Update now, the copy prompt or the update skill); projects and run states are untouched, and nothing migrates. Older runs show less in the new panel because they did not record it.
