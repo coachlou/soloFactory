@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { checkAction, checkItemId, factoryBoard, locateFactory, projectDir, run } from "../src/factory-cli.mjs";
 import { createSoloFactoryServer } from "../src/server.mjs";
-import { JobStore } from "../src/store.mjs";
 import { briefMarkdown, COVERAGE_KEYS } from "../src/interview.mjs";
 
 // A fake `factory`: echoes its argv as JSON, or plays a canned answer picked by FAKE_MODE.
@@ -183,8 +183,6 @@ test("POST /api/factory/intake writes the brief outside the repo, proposes, and 
   await assert.rejects(readFile(path.join(project, ".factory", "draft-brief.json")));
   assert.deepEqual(JSON.parse(await readFile(path.join(project, ".solofactory", "readded.json"), "utf8")), ["2026-01-01-abcd1234"]);
   assert.equal((await post("/api/factory/intake", { path: project, jobId: "../x" })).status, 400);
-  await post("/api/projects/select", { id: "projects/app" });
-  assert.equal((await (await post("/api/jobs", { provider: "fixture", brief: BRIEF, coverage: COMPLETE, transcript: [] })).json()).code, "factory_project");
   assert.equal((await post("/api/factory/intake", { path: project, jobId: "nope" })).status, 404);
 });
 
@@ -193,7 +191,7 @@ test("POST /api/factory/migrate asks first, then runs factory init at Vibe", asy
   const project = path.join(home, "projects", "old");
   await mkdir(path.join(project, ".solofactory"), { recursive: true });
   const post = await serve(t, home, { ...process.env, SOLOFACTORY_FACTORY_BIN: await fake(home) });
-  assert.deepEqual((await post.get("/api/factory/board")).older, [{ path: project, name: "old", migrated: false, running: false, unfinished: [] }]);
+  assert.deepEqual((await post.get("/api/factory/board")).older, [{ path: project, name: "old", migrated: false, unfinished: [] }]);
   const asked = await (await post("/api/factory/migrate", { path: project })).json();
   assert.equal(asked.code, "needs-yes");
   assert.ok(asked.error.files.length);
@@ -210,9 +208,10 @@ test("Re-add sends an unfinished 0.14.0 run's brief through intake and drops it 
   const project = path.join(home, "projects", "old");
   await mkdir(path.join(project, ".factory"), { recursive: true });
   await writeFile(path.join(project, ".factory", "config"), "");
-  const store = new JobStore(project);
-  const job = await store.create({ brief: BRIEF, transcript: [], provider: "claude" });
-  await store.writeState({ ...job, state: "failed" });
+  // A 0.14.0 run as the old engine left it on disk: .solofactory/runs/<id>/state.json.
+  const job = { id: "2026-01-01-abcd1234", brief: BRIEF, state: "failed", createdAt: "2026-01-01T00:00:00.000Z" };
+  await mkdir(path.join(project, ".solofactory", "runs", job.id), { recursive: true });
+  await writeFile(path.join(project, ".solofactory", "runs", job.id, "state.json"), JSON.stringify(job));
   const post = await serve(t, home, { ...process.env, SOLOFACTORY_FACTORY_BIN: await fake(home) });
   const [older] = (await post.get("/api/factory/board")).older;
   assert.deepEqual(older.unfinished, [{ jobId: job.id, title: "Pocket Pulse", state: "failed" }]);
@@ -231,4 +230,28 @@ test("POST /api/projects scaffolds a new project with factory init and commits i
   await assert.rejects(readFile(path.join(dir, ".solofactory", "jobs.json")));
   const { execFileSync } = await import("node:child_process");
   assert.match(execFileSync("git", ["log", "--format=%s"], { cwd: dir, encoding: "utf8" }), /^factory: init$/m);
+});
+
+test("with no factory CLI, POST /api/projects makes nothing and says how to install", async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "fcli-nocli-"));
+  const post = await serve(t, home, { PATH: "" });
+  const response = await post("/api/projects", { name: "My App" });
+  assert.equal(response.status, 503);
+  const body = await response.json();
+  assert.equal(body.code, "no-cli");
+  assert.match(body.error, /BigFactory|INSTALL/);
+  await assert.rejects(readFile(path.join(home, "projects", "my-app")), { code: "ENOENT" });
+});
+
+test("the 0.14.0 engine routes are gone from the server and the page", async (t) => {
+  const { readdir } = await import("node:fs/promises");
+  const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+  for (const dir of ["src", "public"]) for (const name of await readdir(path.join(root, dir))) {
+    if (!/\.(mjs|js|html)$/.test(name)) continue;
+    const text = await readFile(path.join(root, dir, name), "utf8");
+    assert.doesNotMatch(text, /\/api\/(jobs|board)\b/, `${dir}/${name} still names an engine route`);
+  }
+  const home = await mkdtemp(path.join(tmpdir(), "fcli-gone-"));
+  const post = await serve(t, home, { PATH: "" });
+  assert.equal((await post("/api/jobs", { brief: BRIEF })).status, 404);
 });

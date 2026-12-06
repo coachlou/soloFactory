@@ -1,38 +1,29 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import http from "node:http";
 import { createHash } from "node:crypto";
-import { appendFile, lstat, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { JobStore } from "./store.mjs";
-import { withReviewDiagnostics } from "./review.mjs";
-import { amendmentPacket, assertBatch, validateRecoveryApproval } from "./feature-recovery.mjs";
-import { MAX_AMENDED_PLAN_BYTES, assertPlanAmendable, admitsPlanning, assertPlanInputsRevised, assertPlanReviewable, buildRecovery, buildRecoveryPacket, continuationAction, newerRunBlocks, previousRelease, SoloFactory, withContinuation } from "./factory.mjs";
-import { watchConfig } from "./watchdog.mjs";
-import { runEvidence, runSummary } from "./summary.mjs";
 import { BackupError, backupState, connectBackup, disconnectBackup, ghGitHub, pushBackup, setBackupEnabled } from "./github-backup.mjs";
-import { backupStatus, dataShape, readConfirmation, shapeChanges, writeConfirmation } from "./data-backup.mjs";
 import {
-  COVERAGE_KEYS,
   INTERVIEW_RESPONSE_SCHEMA,
   briefMarkdown,
-  briefNotices,
   runGuideTurn,
   makeOpeningTurn,
   validateInterviewResult,
   validateMessages,
 } from "./interview.mjs";
-import { checkModels, claudeMaxTurns, createProvider, detectProviderDiagnostics, discoverProviders } from "./providers.mjs";
+import { checkModels, createProvider, discoverProviders } from "./providers.mjs";
 import { createFixtureProvider } from "./fixture-provider.mjs";
 import { createUpdateChecker } from "./update-check.mjs";
 import { createUpdateRunner } from "./update-run.mjs";
 import { nodeVersionStatus } from "./node-version.mjs";
 import { checkAction, factoryBoard, locateFactory, projectDir, run as runFactory } from "./factory-cli.mjs";
-import { REPORTABLE_STATES, buildDiagnostics, issuesConfig, renderReport, scrub, validateFeedback } from "./feedback.mjs";
+import { issuesConfig, renderReport, scrub, validateFeedback } from "./feedback.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const PARKED = new Set(["failed", "interrupted", "cancelled", "paused"]);
 const projectRoot = path.dirname(here);
 const publicRoot = path.join(projectRoot, "public");
 const manualFile = path.join(projectRoot, "docs", "manual", "index.html");
@@ -56,218 +47,29 @@ export async function createSoloFactoryServer(options = {}) {
     }
     await mkdir(home, { recursive: true }).then(() => appendFile(errorLog, `${JSON.stringify(line)}\n`)).catch(() => {});
   }
-  let active; // { id, dir } — the project the owner is viewing; job endpoints default to its store
+  let active; // { id, dir } — the project the owner is viewing
   // The interview in progress, per project: until Start it lived only in the tab, so a reload,
   // the board or a project switch lost a ready brief (member report, 2026-11).
   const draftFile = (dir) => path.join(dir, ".factory", "draft-brief.json");
-  let store;
-  const stores = new Map();
-  const storeFor = (id) => stores.get(id) ?? stores.set(id, new JobStore(path.join(root, id))).get(id);
+  const reader = (dir) => runsOf(dir); // read-only 0.14.0 run briefs, for Re-add (spec §4c)
   async function openProject(id) {
-    const next = storeFor(id);
-    // A BigFactory project (.factory/config) gets none of the 0.14.0 scaffolding: no .solofactory/, no templates.
-    if (!(await isFactoryProject(next.project))) await next.init();
-    // No recoverInterrupted here: another project's run may be live. Restart recovery runs once, at startup.
-    for (const job of await next.list()) await ensureRecovery(job, next);
-    active = { id, dir: next.project };
-    store = next;
+    active = { id, dir: path.join(root, id) };
     await mkdir(home, { recursive: true });
     await writeFile(activeFile, `${id}\n`);
   }
-  // Scheduler (docs/run-queue-spec.md): one active run per project, at most maxActiveRuns overall, FIFO otherwise.
-  const maxActiveRuns = Math.max(1, Number(options.maxActiveRuns ?? process.env.SOLOFACTORY_MAX_ACTIVE_RUNS) || 1);
-  const runs = new Map(); // projectId -> { jobId, factory, promise }
-  const queue = []; // { projectId, jobId, mode: "start" | "resume" | "restart", fromSlice? }
-  const jobProject = new Map(); // jobId -> projectId, for jobs the scheduler has touched
-  const queuedJobs = [];
   {
     const projects = await discoverProjects(root);
-    for (const project of projects) {
-      const projectStore = storeFor(project.id);
-      await projectStore.recoverInterrupted();
-      for (const job of await projectStore.list()) {
-        // Seed jobProject from every job on disk, not just queued ones, so a restart doesn't
-        // make storeOfJob() fall back to the active project for a job that belongs elsewhere.
-        jobProject.set(job.id, project.id);
-        if (job.state === "queued") queuedJobs.push({ projectId: project.id, job });
-      }
-    }
     const remembered = (await readFile(activeFile, "utf8").catch(() => "")).trim();
     await openProject(projects.find((p) => p.id === remembered)?.id ?? projects[0]?.id ?? "projects/default");
   }
   const skill = await readFile(path.join(projectRoot, "skills", "factory-guide.md"), "utf8");
   const fixtureMode = options.fixtureMode ?? process.env.SOLOFACTORY_DEMO === "1";
-  // Repair turns per gate budget. Only a smoke test lowers it, to reach an exhausted budget on a real provider.
-  const maxRepairs = /^\d+$/.test(process.env.SOLOFACTORY_MAX_REPAIRS ?? "") ? Number(process.env.SOLOFACTORY_MAX_REPAIRS) : 2;
-  // Which features get a scoped review: "all" (default) or "risky" (uncased or browser checks, edited earlier proofs).
-  // Saved on each new run, so a resume keeps the value its run started with. Smoke A/B only.
-  const featureReview = process.env.SOLOFACTORY_FEATURE_REVIEW || "all";
-  if (!["all", "risky"].includes(featureReview)) throw new Error(`SOLOFACTORY_FEATURE_REVIEW must be "all" or "risky", not "${featureReview}".`);
-  // Tests that exercise the owner's manual Approve path turn the automatic repair start off.
-  const autoStartRepairs = options.autoStartRepairs ?? true;
-  watchConfig(); // fails fast on an invalid progress window or loop threshold
-  claudeMaxTurns(); // and on an invalid per-turn step limit
-  const providerFactory = options.providerFactory ?? ((id, models) => {
-    if (id === "fixture" && fixtureMode) return createFixtureProvider();
-    // Runs made with SOLOFACTORY_DEMO=1 persist in the project; outside demo mode they can't run.
-    if (id === "fixture") throw new Error("This run was made in demo mode. Start SoloFactory with SOLOFACTORY_DEMO=1 to resume it, or Dismiss it.");
-    return createProvider(id, models);
-  });
-  const factories = new Map();
-  let closing = false;
+  const providerFactory = options.providerFactory ?? ((id, models) => (id === "fixture" && fixtureMode ? createFixtureProvider() : createProvider(id, models)));
 
-  // A project's queue waits while its most recently started run is parked and unresolved:
-  // the tree may be mid-repair, and the next release must not build on it. A queued resume of that run
-  // does not release it: the start would run first, or beside the repair.
-  async function blockerFor(projectId) {
-    const started = (await storeFor(projectId).list()).filter((job) => job.startedAt);
-    const last = started.sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
-    return last && PARKED.has(last.state) && !last.dismissed ? last.id : null;
-  }
-
-  async function drainOnce() {
-    for (let i = 0; i < queue.length && runs.size < maxActiveRuns && !closing; ) {
-      const entry = queue[i];
-      const blocked = runs.has(entry.projectId) || (entry.mode === "start" && (await blockerFor(entry.projectId)));
-      // enqueue may unshift during that await: find this entry again rather than trust the old index.
-      i = queue.indexOf(entry);
-      if (blocked) { i += 1; continue; }
-      queue.splice(i, 1);
-      const projectStore = storeFor(entry.projectId);
-      await projectStore.init();
-      const job = await projectStore.read(entry.jobId);
-      const factory = new SoloFactory({ store: projectStore, provider: providerFactory(job.provider, job.models), maxRepairs, autoStartRepairs });
-      factories.set(job.id, factory);
-      const run = { jobId: job.id, factory };
-      runs.set(entry.projectId, run);
-      const launch = entry.mode === "recovery-plan" ? factory.planRecovery(job.id, entry.guidance, { features: entry.features })
-        : entry.mode === "recovery-review" ? factory.amendRecovery(job.id, entry.submission)
-        : entry.mode === "recovery-start" ? factory.startRecovery(job.id, entry.planDigest, { features: entry.features })
-        : entry.mode === "resume" ? factory.resume(job.id, { features: entry.features }) : entry.mode === "restart" ? factory.restartFromSlice(job.id, entry.fromSlice) : factory.start(job.id);
-      run.promise = launch
-        .catch((error) => {
-          console.error(`run ${job.id}: ${error.message}`);
-          return logError({ source: "run", project: entry.projectId, jobId: job.id, code: error.code, message: error.message });
-        })
-        // A run that fails is settled by the factory, not thrown, so read its final state.
-        .then(() => projectStore.read(job.id))
-        .then((after) => after.state === "failed" && logError({ source: "run", project: entry.projectId, jobId: job.id, code: after.error?.code, message: after.error?.message, stage: after.failedState }))
-        .catch(() => {})
-        .finally(() => {
-          runs.delete(entry.projectId);
-          drain();
-        });
-    }
-  }
-  // Serialised so concurrent enqueues and settlements never double-start a project.
-  let draining = Promise.resolve();
-  const drain = () => (draining = draining.then(drainOnce).catch((error) => {
-    console.error(`scheduler: ${error.message}`);
-    return logError({ source: "scheduler", code: error.code, message: error.message });
-  }));
-
-  // Runs fn on the drainer's chain, so no queued entry launches between fn's checks and its writes.
-  const exclusive = (fn) => { const result = draining.then(fn); draining = result.catch(() => {}); return result; };
-
-  function enqueue(projectId, jobId, mode = "start", { front = false, ...extra } = {}) {
-    jobProject.set(jobId, projectId);
-    queue[front ? "unshift" : "push"]({ projectId, jobId, mode, ...extra });
-    return drain();
-  }
-  for (const { projectId, job } of queuedJobs.sort((a, b) => a.job.createdAt.localeCompare(b.job.createdAt))) enqueue(projectId, job.id);
-
-  // Apps the server stopped (shutdown, or found dead at startup) start again, in the background, on
-  // their old port when free. Only each project's newest completed run may; the owner's stops stay stopped.
-  const restarts = [];
-  if (process.env.SOLOFACTORY_RESTART_APPS !== "0") {
-    for (const project of await discoverProjects(root)) {
-      const projectStore = storeFor(project.id);
-      const jobs = await projectStore.list();
-      const job = jobs.find((run) => run.state === "completed" && !run.rolledBack); // after a rollback, the previous release
-      if (job?.deployment?.status !== "stopped" || job.deployment.stoppedBy !== "server" || newerRunBlocks(jobs, job.id)) continue;
-      // relaunch never calls the model, so the run's provider is not needed (a demo run restarts outside demo mode too).
-      const factory = new SoloFactory({ store: projectStore, provider: { id: job.provider ?? "none" }, maxRepairs, autoStartRepairs });
-      factories.set(job.id, factory); // reachable for stop-app and shutdown
-      restarts.push(factory.relaunch(job.id, { port: job.deployment.port, restart: true }).catch(() => {})); // restart_failed is on the run
-    }
-  }
-
-  const storeOfJob = (id) => storeFor(jobProject.get(id) ?? active.id);
-  // Setting aside or starting over a parked follow-on puts the shipped app back. Runs once per job:
-  // the dismissed flag guards it, so a later build is never rewound. Resume keeps the half-built work.
-  const rollBack = async (job, jobStore) => {
-    if (!PARKED.has(job.state) || job.dismissed || !job.baseCommit) return;
-    await jobStore.reset(job.baseCommit);
-    await jobStore.appendEvent(job.id, { type: "job.rolled_back", state: job.state, message: `App restored to the release before this run (${job.baseCommit.slice(0, 7)})` });
-  };
-  // Start over and a revised brief both replace a parked run: its files go back and it stops holding the queue.
-  const supersede = async (original, jobStore) => {
-    if (!PARKED.has(original.state)) return;
-    await rollBack(original, jobStore);
-    original.dismissed = true;
-    await jobStore.writeState(original);
-  };
-  // A past run's brief can be reopened once the run has stopped or finished and nothing is running it again.
-  const revisable = (job) => (PARKED.has(job.state) || job.state === "completed") && !queue.some((entry) => entry.jobId === job.id) && ![...runs.values()].some((run) => run.jobId === job.id && !PARKED.has(job.state));
-  const busyJobId = () => runs.get(active.id)?.jobId ?? null;
-  // Rollback is a hard reset, so any run of the project, running or queued in any mode, blocks it.
-  const projectBusy = (projectId) => runs.has(projectId) || queue.some((entry) => entry.projectId === projectId);
-  // The release a shipped follow-on rolls back to: only the project's newest completed run, with nothing newer in the folder.
-  const rollbackTarget = (job, list) => {
-    if (job.state !== "completed" || !job.followOn || !job.baseCommit || job.rolledBack || newerRunBlocks(list, job.id)) return null;
-    const at = list.findIndex((run) => run.id === job.id);
-    if (list.findIndex((run) => run.state === "completed" && !run.rolledBack) !== at) return null;
-    return list.slice(at + 1).find((run) => run.state === "completed" && !run.rolledBack) ?? null;
-  };
-  // A run persists its parked state before the scheduler releases its writer slot (the settlement reads the
-  // final state and logs a failure first). An owner acting on the parked card in that window must not get a
-  // "worker is still running" refusal, so wait, bounded, for this job's own run to settle.
-  async function settleParked(projectId, id, timeoutMs = 10_000) {
-    const run = runs.get(projectId);
-    if (run?.jobId !== id || !run.promise) return;
-    const job = await storeFor(projectId).read(id).catch(() => null);
-    if (!job || !PARKED.has(job.state)) return;
-    let timer;
-    await Promise.race([run.promise, new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);
-    clearTimeout(timer);
-  }
-  const schedulerStatus = () => ({ busyJobId: busyJobId(), maxActiveRuns, activeRuns: [...runs].map(([projectId, run]) => ({ projectId, jobId: run.jobId })) });
-
-  // The data-backup question and the rollback offer for a run. list: JobStore.list(), newest first; given only
-  // the run itself, no earlier release is in it, so there is no rollback offer.
-  async function releaseExtras(projectId, job, list, busy) {
-    const asked = backupStatus(job, null).needed;
-    const dataBackup = asked ? backupStatus(job, await readConfirmation(storeFor(projectId).jobDir(job.id))) : backupStatus(job, null);
-    const prior = job.followOn && !busy ? rollbackTarget(job, list) : null;
-    return { dataBackup, rollbackTo: prior && { jobId: prior.id, name: prior.brief?.workingName || prior.id, date: prior.completedAt ?? prior.createdAt, release: prior.release?.number ?? null } };
-  }
-
-  async function annotateJobs(projectId, jobs) {
-    const blockedBy = runs.has(projectId) ? null : await blockerFor(projectId);
-    const busy = projectBusy(projectId);
-    return Promise.all(jobs.map(async (stored) => {
-      const position = queue.findIndex((entry) => entry.jobId === stored.id);
-      const run = runs.get(projectId);
-      const live = run?.jobId === stored.id ? run.factory.supervision(stored.id) : null;
-      // Supervision is a label beside the lifecycle, never a replacement: live while this server owns the run,
-      // the last observation once it parks.
-      const supervision = live ?? (PARKED.has(stored.state) && stored.error && stored.watch?.observed ? { ...stored.watch.observed, status: "Action needed", monitoring: false } : null);
-      const job = { ...withContinuation(stored, { maxRepairs, busy: position >= 0 || run?.jobId === stored.id }), supervision, pendingPause: Boolean(run?.factory.pausePending(stored.id)), ...(await releaseExtras(projectId, stored, jobs, busy)) };
-      if (position < 0) return job;
-      return { ...job, queuePosition: position + 1, queuedFor: queue[position].mode, blockedBy: queue[position].mode === "start" ? blockedBy : null };
-    }));
-  }
-
-  async function listProjects() {
-    return (await discoverProjects(root)).map((project) => ({
-      ...project,
-      activeJobId: runs.get(project.id)?.jobId ?? null,
-      queued: queue.filter((entry) => entry.projectId === project.id).length,
-    }));
-  }
+  const listProjects = () => discoverProjects(root);
 
   // Projects SoloFactory 0.14.0 built (spec §4c): not yet moved (no .factory/config), or moved with runs that never
-  // finished. Those are listed for Re-add through intake; nothing is converted on its own.
+  // finished. Those are listed for Re-add through intake; nothing is converted on its own, and nothing runs them here.
   async function olderProjects() {
     const older = [];
     for (const project of await discoverProjects(root)) {
@@ -275,62 +77,20 @@ export async function createSoloFactoryServer(options = {}) {
       if (!(await stat(path.join(dir, ".solofactory")).catch(() => null))) continue;
       const migrated = await isFactoryProject(dir);
       const readded = await readReadded(dir);
-      const unfinished = (await storeFor(project.id).list())
+      const unfinished = (await reader(dir))
         .filter((job) => UNFINISHED.has(job.state) && !job.dismissed && job.brief && !readded.includes(job.id))
         .map((job) => ({ jobId: job.id, title: job.brief.workingName ?? job.brief.promise ?? job.id, state: job.state }));
       if (migrated && !unfinished.length) continue;
-      older.push({ path: dir, name: project.name, migrated, running: runs.has(project.id) || queue.some((e) => e.projectId === project.id), unfinished });
+      older.push({ path: dir, name: project.name, migrated, unfinished });
     }
     return older;
-  }
-
-  // Board (docs/run-board-and-controls-spec.md): every project's jobs bucketed by state.
-  // ponytail: re-lists each project's jobs per poll on top of discoverProjects; cache if it shows.
-  const BOARD_COLUMN = { repairing: "building", failed: "parked", interrupted: "parked", cancelled: "parked", paused: "parked" };
-  async function board() {
-    const columns = { queued: [], specifying: [], building: [], reviewing: [], deploying: [], parked: [], completed: [] };
-    for (const project of await discoverProjects(root)) {
-      const jobs = await annotateJobs(project.id, await storeFor(project.id).list());
-      let completed = 0;
-      for (const job of jobs) {
-        const column = BOARD_COLUMN[job.state] ?? job.state;
-        if (!columns[column] || (column === "completed" && completed++ >= 5)) continue;
-        const card = {
-          jobId: job.id,
-          project: project.name,
-          projectId: project.id,
-          promise: job.brief?.promise ?? null,
-          workingName: job.brief?.workingName ?? null,
-          dismissed: !!job.dismissed,
-          state: job.state,
-          stage: job.stage ?? null,
-          startedAt: job.startedAt ?? null,
-          elapsedMs: job.startedAt ? new Date(job.stageHistory?.at(-1)?.endedAt ?? job.completedAt ?? Date.now()) - new Date(job.startedAt) : null,
-        };
-        if (job.sdlc === "slices") {
-          const total = (job.slicePlanIds ?? []).length;
-          const done = (job.sliceDone ?? []).length;
-          card.slices = {
-            done,
-            total,
-            current: job.slicePlanIds?.[job.sliceIndex] ?? null,
-            substage: job.featureCursor?.substage ?? null,
-            repairs: Object.values(job.sliceStats ?? {}).reduce((sum, s) => sum + (s.repairs ?? 0), 0),
-          };
-        }
-        if (job.recoveryPhase?.plan) card.slices = { done: job.recoveryPhase.done.length, total: job.recoveryPhase.plan.slices.length, current: job.recoveryPhase.current ?? null, repairs: 0, remainingRepairs: Math.max(0, (job.repairBudgetLimit ?? 0) - (job.attempt ?? 0)) };
-        if (job.blockedBy) card.blockedBy = job.blockedBy;
-        columns[column].push(card);
-      }
-    }
-    return { columns, maxActiveRuns, active: runs.size };
   }
 
   // Switching only changes what the owner is viewing; runs in other projects keep going.
   async function selectProject(response, id) {
     if (!(await discoverProjects(root)).some((p) => p.id === id)) return json(response, 404, { error: `Unknown project: ${id}.` });
     if (id !== active.id) await openProject(id);
-    return json(response, 200, { active: active.id, projects: await listProjects(), ...schedulerStatus() });
+    return json(response, 200, { active: active.id, projects: await listProjects() });
   }
   // Update notice: checked at start and when the page loads or asks; never on a timer. Off with
   // SOLOFACTORY_UPDATE_CHECK=0, and always off under node --test so tests never reach the network.
@@ -342,7 +102,12 @@ export async function createSoloFactoryServer(options = {}) {
   // Update now (src/update-run.mjs): only in an installed folder, never while anything builds or waits.
   const updater = createUpdateRunner({
     root, home, appRoot: projectRoot, current: version, agent: options.updateAgent, onUpdated: () => options.onUpdated?.(),
-    busy: () => (runs.size || queue.length ? "Something is building or waiting to build. Let it finish, or pause it, then update." : null),
+    // Spec §4 row /api/update/run: busy while any project has a live AFK run (`status --all`, a worktree with afk: true).
+    busy: async () => {
+      const board = await factoryBoard({ root, env: options.factoryEnv ?? process.env });
+      const afk = (board.projects ?? []).some((p) => p.afk || (p.worktrees ?? []).some((w) => w.afk));
+      return afk ? "An AFK run is going. Stop it on the board, then update." : null;
+    },
     newer: async () => { const r = await checkForUpdate?.(); return r?.newer ? r.latest : null; },
   });
   const issuesUrl = options.issuesUrl ?? process.env.SOLOFACTORY_ISSUES_URL;
@@ -354,8 +119,8 @@ export async function createSoloFactoryServer(options = {}) {
     try {
       const url = new URL(request.url, "http://127.0.0.1");
       if (request.method === "GET" && url.pathname === "/api/health") {
-        // Server alive is this response; worker progress is each active run's supervision status.
-        return json(response, 200, { ok: true, project: active.id, ...schedulerStatus(), workers: [...runs].map(([projectId, run]) => ({ projectId, jobId: run.jobId, supervision: run.factory.supervision(run.jobId) })) });
+        // workers stays (always empty) so a second start can tell a running SoloFactory from another app (isEntry).
+        return json(response, 200, { ok: true, project: active.id, workers: [] });
       }
       if (request.method === "GET" && url.pathname === "/api/update") {
         if (!checkForUpdate) return json(response, 200, { current: version, disabled: true });
@@ -368,11 +133,11 @@ export async function createSoloFactoryServer(options = {}) {
         const { status, ...body } = await updater.start((await readJson(request)).provider);
         return json(response, status, body);
       }
-      if (updater.running && request.method === "POST" && (url.pathname.startsWith("/api/jobs") || url.pathname.startsWith("/api/factory/"))) {
-        return json(response, 409, { error: "SoloFactory is updating. Runs can start again after it restarts." });
+      if (updater.running && request.method === "POST" && url.pathname.startsWith("/api/factory/")) {
+        return json(response, 409, { error: "SoloFactory is updating. Try again after it restarts." });
       }
       // The BigFactory board (spec §4), read-only: `factory status --all` over the projects. One call in flight,
-      // shared by every poller. The old /api/board stays for the 0.14.0 runs view until the engine goes (PR 4).
+      // shared by every poller.
       if (request.method === "GET" && url.pathname === "/api/factory/board") {
         factoryCall ??= Promise.all([factoryBoard({ root, env: options.factoryEnv ?? process.env }), olderProjects()])
           .then(([board, older]) => ({ ...board, older })).finally(() => { factoryCall = null; });
@@ -400,11 +165,10 @@ export async function createSoloFactoryServer(options = {}) {
         const file = path.join(home, "briefs", `${path.basename(dir)}-${createHash("sha1").update(dir).digest("hex").slice(0, 8)}.md`);
         const env = options.factoryEnv ?? process.env;
         const bin = await locateFactory({ root, env });
-        const id = path.relative(root, dir);
         let brief;
         if (body.jobId !== undefined) {
           if (typeof body.jobId !== "string" || !/^[a-z0-9-]+$/.test(body.jobId)) return json(response, 400, { error: "jobId must be a run id." });
-          brief = (await storeFor(id).list()).find((job) => job.id === body.jobId)?.brief;
+          brief = (await reader(dir)).find((job) => job.id === body.jobId)?.brief;
           if (!brief) return json(response, 404, { error: `No brief for run ${body.jobId}.` });
         } else {
           try { brief = validateInterviewResult({ message: "Ready", status: "ready", coverage: body.coverage, brief: body.brief }).brief; }
@@ -438,22 +202,15 @@ export async function createSoloFactoryServer(options = {}) {
         const body = await readJson(request);
         let dir;
         try { dir = await projectDir(root, body.path); } catch (error) { return json(response, 400, { error: error.message }); }
-        const id = path.relative(root, dir);
         if (await isFactoryProject(dir)) return json(response, 409, { error: "This project is already on BigFactory." });
-        if (runs.has(id) || queue.some((entry) => entry.projectId === id)) {
-          return json(response, 409, { error: "A SoloFactory 0.14.0 run is still running or queued here. Let it finish or stop it on the main page, then move the project." });
-        }
         if (body.yes !== true) return json(response, 200, { ok: false, code: "needs-yes", error: { code: "needs-yes", message: `Move ${path.basename(dir)} to BigFactory? factory init --level vibe adds, without committing:`, files: MIGRATE_FILES } });
         const env = options.factoryEnv ?? process.env;
         const result = await runFactory(dir, ["init", dir, "--target", "web", "--level", "vibe", "--name", path.basename(dir)], { bin: await locateFactory({ root, env }), env });
         if (result.ok) await ignoreLines(dir, [".solofactory/", ...UI_IGNORES]);
         return json(response, 200, result);
       }
-      if (request.method === "GET" && url.pathname === "/api/board") {
-        return json(response, 200, await board());
-      }
       if (request.method === "GET" && url.pathname === "/api/projects") {
-        return json(response, 200, { projects: await listProjects(), active: active.id, ...schedulerStatus() });
+        return json(response, 200, { projects: await listProjects(), active: active.id });
       }
       if (request.method === "POST" && url.pathname === "/api/projects") {
         const body = await readJson(request);
@@ -464,11 +221,11 @@ export async function createSoloFactoryServer(options = {}) {
         const dir = path.join(root, id);
         const env = options.factoryEnv ?? process.env;
         const bin = await locateFactory({ root, env });
-        // ponytail: no factory CLI means the 0.14.0 scaffold, as before, until the engine goes (PR 4).
-        if (!bin) { await new JobStore(dir).init(); return selectProject(response, id); }
+        // No CLI, no project: there is no 0.14.0 layout to fall back to. Checked before anything is written.
+        if (!bin) return json(response, 503, { error: NO_CLI, code: "no-cli" });
         // git init first: factory init installs into an enclosing repo, and root can sit inside one (the source checkout).
         await mkdir(dir, { recursive: true });
-        const git = (...args) => new JobStore(dir).git(...args);
+        const git = (...args) => execFileAsync("git", ["-c", "user.name=SoloFactory", "-c", "user.email=factory@solofactory.local", ...args], { cwd: dir });
         await git("init", "-q", "-b", "main");
         const result = await runFactory(dir, ["init", dir, "--target", "web", "--level", "vibe", "--name", slug], { bin, env });
         if (!result.ok) {
@@ -497,15 +254,12 @@ export async function createSoloFactoryServer(options = {}) {
           version,
           issues: issues ? { base: issues.base, available: true } : null,
           profiles: { builtins: builtinProfiles(), custom: await readProfiles(profilesFile) },
-          sdlcOptions: [
-            { id: "slices", label: "Planned features", detail: "A reviewed feature plan first, then each feature is built, proved and reviewed before the next starts." },
-          ],
         });
       }
       // GitHub backup of the open project (docs/github-backup-spec.md). GET reads only backup.json, so the hub can poll it.
       if (url.pathname.startsWith("/api/projects/backup")) {
         const github = options.github ?? ghGitHub();
-        const dir = store.project;
+        const dir = active.dir;
         try {
           if (request.method === "GET" && url.pathname === "/api/projects/backup") return json(response, 200, await backupState(dir));
           if (request.method === "GET" && url.pathname === "/api/projects/backup/accounts") return json(response, 200, { accounts: await github.accounts() });
@@ -553,19 +307,10 @@ export async function createSoloFactoryServer(options = {}) {
         if (body.review) {
           const draft = await readFile(draftFile(dir), "utf8").then(JSON.parse).catch(() => null);
           if (!draft?.guide?.brief) return json(response, 409, { error: "There is no brief in progress to review.", code: "draft_missing" });
-          const previous = draft.revises ? (await store.read(draft.revises).catch(() => null))?.brief ?? null : null;
+          const previous = draft.revises ? (await reader(dir)).find((job) => job.id === draft.revises)?.brief ?? null : null;
           review = { brief: draft.guide.brief, previous };
         }
-        const latest = (await store.list())[0];
-        const current = latest ? await withReviewDiagnostics(latest, active.dir) : null;
-        const runContext = current ? {
-          project: active.id, jobId: current.id, state: current.state, strategy: current.sdlc ?? "single",
-          repairAttempts: current.attempt ?? 0,
-          featureRecovery: current.recoveryPhase ? { status: current.recoveryPhase.status, done: current.recoveryPhase.done, current: current.recoveryPhase.current,
-            // The plan stays on disk (up to MAX_AMENDED_PLAN_BYTES); the guide reads it from the project when it needs it.
-            planFile: current.recoveryPhase.planFile ?? null, features: current.recoveryPhase.plan?.slices.length ?? 0, gaps: current.recoveryPhase.request?.checks ?? [], planBlockers: current.recoveryPhase.planBlockers ?? [], remainingRepairs: Math.max(0, (current.repairBudgetLimit ?? 0) - current.attempt) } : null,
-          recoveryPacket: PARKED.has(current.state) ? buildRecoveryPacket(withContinuation({ ...current, recovery: current.recovery ?? buildRecovery(current, active.dir, undefined, { maxRepairs }) }, { maxRepairs })) : null,
-        } : { project: active.id, state: "no-runs" };
+        const runContext = { project: active.id, state: "no-runs" }; // runs live in BigFactory now; the board shows them
         const guide = providerFactory(provider, inputModels(body.models));
         const result = await runGuideTurn((prompt) => guide.run({
           // The guide runs inside the active project so its transcript is that project's memory
@@ -657,438 +402,9 @@ export async function createSoloFactoryServer(options = {}) {
           if (!error.code?.startsWith("feedback_")) throw error;
           return json(response, error.code === "feedback_too_large" ? 413 : 400, { error: error.message, code: error.code });
         }
-        let diagnostics = null;
-        if (feedback.includeDiagnostics && feedback.jobId) {
-          // store.read, not ensureRecovery: previewing a report must never mutate run evidence.
-          const jobStore = storeOfJob(feedback.jobId);
-          const job = await jobStore.read(feedback.jobId);
-          if (!REPORTABLE_STATES.includes(job.state)) return json(response, 409, { error: "Diagnostics are only available for failed, interrupted, or cancelled runs.", code: "feedback_not_reportable" });
-          const factory = factories.get(job.id) ?? new SoloFactory({ store: jobStore, provider: providerFactory(job.provider, job.models), maxRepairs, autoStartRepairs });
-          const { summary } = await factory.telemetry(job.id);
-          diagnostics = buildDiagnostics({ job, events: await jobStore.events(job.id, 500), summary, version });
-        }
-        return json(response, 200, renderReport(feedback.mode, feedback.fields, diagnostics));
+        // ponytail: no run diagnostics since the 0.14.0 engine went; the report carries what the owner typed.
+        return json(response, 200, renderReport(feedback.mode, feedback.fields, null));
       }
-
-      if (request.method === "GET" && url.pathname === "/api/jobs") {
-        return json(response, 200, { jobs: await annotateJobs(active.id, await store.list()), project: active.id, ...schedulerStatus() });
-      }
-      if (request.method === "POST" && url.pathname === "/api/jobs") {
-        const body = await readJson(request);
-        if (await isFactoryProject(active.dir)) return json(response, 409, { error: "This project is on BigFactory: briefs go through factory intake, not a 0.14.0 run.", code: "factory_project" });
-        const provider = requireProvider(body.provider, fixtureMode);
-        // Every new run is planned; single builds exist only as history and cannot be requested.
-        const sdlc = body.sdlc ?? "slices";
-        if (sdlc !== "slices") return json(response, 400, { error: `New runs always plan features first; "${sdlc}" is not available.` });
-        validateMessages(body.transcript);
-        const validated = validateInterviewResult({
-          message: "Ready",
-          status: "ready",
-          coverage: body.coverage,
-          brief: body.brief,
-        });
-        // Same scan the Guide's review screen shows. A brief posted straight here (e.g. from chat) has
-        // no Guide turn to send it back to, so like the Guide's second pass it queues with notices, never a block.
-        const notices = briefNotices(validated.brief);
-        // A brief reopened from a past run sets aside the stopped run holding the project's queue, like Start over.
-        // The draft names that run (replaces) when it was opened; if another run holds the queue now, the owner
-        // must see that before its files are rolled back. A completed run is never dismissed here; it is rolled back only by POST /rollback.
-        let blocker = null;
-        if (body.revises !== undefined) {
-          if (typeof body.revises !== "string" || !/^[a-z0-9-]+$/.test(body.revises)) return json(response, 400, { error: "revises must be a run id.", code: "revise_invalid" });
-          const current = runs.get(active.id)?.jobId;
-          if (current) await settleParked(active.id, current);
-          const revised = await store.read(body.revises);
-          if (!revisable(revised)) return json(response, 409, { error: "The run this brief revises is running or queued again, so this brief cannot replace it. Start over in the interview to queue this brief on its own.", code: "revise_not_parked" });
-          const holder = await blockerFor(active.id);
-          if (holder !== (body.replaces ?? null)) {
-            // Save the current holder to the draft so the owner sees it on the Queue button; the next press queues.
-            const draft = await readFile(draftFile(active.dir), "utf8").then(JSON.parse).catch(() => null);
-            if (draft?.revises === body.revises) await writeFile(draftFile(active.dir), JSON.stringify({ ...draft, replaces: holder }, null, 2));
-            const now = holder === body.revises ? `queuing now replaces run ${holder}` : holder ? `queuing now sets aside run ${holder}` : "queuing now adds a new run and sets nothing aside";
-            return json(response, 409, { error: `The stopped run holding this project changed since this brief was opened: ${now}. Check the Queue button, then press it again.`, code: "revise_blocker_changed", replaces: holder });
-          }
-          blocker = holder && (await store.read(holder));
-        }
-        const models = inputModels(body.models);
-        const job = await store.create({ brief: validated.brief, transcript: body.transcript, provider, models, sdlc, notices, featureReview });
-        if (blocker) await supersede(blocker, store);
-        await enqueue(active.id, job.id, "start", { front: Boolean(blocker) });
-        await rm(draftFile(active.dir), { force: true });
-        const [annotated] = await annotateJobs(active.id, [await store.read(job.id)]);
-        return json(response, 202, { job: annotated, notices });
-      }
-
-      const jobMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)$/);
-      if (request.method === "GET" && jobMatch) {
-        const jobStore = storeOfJob(jobMatch[1]);
-        const job = await ensureRecovery(await jobStore.read(jobMatch[1]), jobStore);
-        // Superseded plans grow without bound (36MB on a long run) and the 1.5s poll crashed the tab; the UI never reads them.
-        const [{ recoveryPhaseHistory, ...annotated }] = await annotateJobs(jobProject.get(job.id) ?? active.id, [job]);
-        // Only a parked follow-on has a fallback release, and finding it reads every run's state file.
-        const projectId = jobProject.get(job.id) ?? active.id;
-        const list = job.followOn ? await jobStore.list() : [job];
-        const previous = job.followOn && PARKED.has(job.state) && !job.dismissed ? previousRelease(job, list) : null;
-        const proofs = await jobStore.proofResults(job.id);
-        const logs = (await isLatestRun(jobStore, job)) ? await runLogs(jobStore) : null;
-        return json(response, 200, { job: { ...annotated, ...(await releaseExtras(projectId, job, list, projectBusy(projectId))), idleGaps: await jobStore.idleGaps(job.id), previousRelease: previous, summary: runSummary(job, proofs), evidence: runEvidence(job, proofs, logs) }, events: await jobStore.events(job.id) });
-      }
-      // Read-only, and only a .log the folder listing names: no path segments ever reach the filesystem.
-      const logMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/logs\/([^/]+)$/);
-      if (request.method === "GET" && logMatch) {
-        const jobStore = storeOfJob(logMatch[1]);
-        const job = await jobStore.read(logMatch[1]);
-        let name;
-        try { name = decodeURIComponent(logMatch[2]); } catch { name = ""; }
-        const names = (await isLatestRun(jobStore, job)) ? await runLogs(jobStore) : [];
-        if (!names.includes(name)) return json(response, 404, { error: "No such log for this run" });
-        const text = await logTail(path.join(jobStore.appDir(job.id), ".factory", "logs", name));
-        if (text === null) return json(response, 404, { error: "No such log for this run" });
-        response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-        return response.end(text);
-      }
-      const telemetryMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/telemetry$/);
-      if (request.method === "GET" && telemetryMatch) {
-        const jobStore = storeOfJob(telemetryMatch[1]);
-        const job = await jobStore.read(telemetryMatch[1]);
-        const factory = factories.get(job.id) ?? new SoloFactory({ store: jobStore, provider: providerFactory(job.provider, job.models), maxRepairs, autoStartRepairs });
-        return json(response, 200, await factory.telemetry(job.id));
-      }
-      const artifactMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/artifacts\/([a-z]+)$/);
-      if (request.method === "GET" && artifactMatch) {
-        const artifact = await storeOfJob(artifactMatch[1]).artifact(artifactMatch[1], artifactMatch[2]);
-        response.writeHead(200, { "content-type": artifact.file.endsWith(".json") ? "application/json; charset=utf-8" : "text/markdown; charset=utf-8" });
-        return response.end(artifact.content);
-      }
-      const cancelMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/cancel$/);
-      if (request.method === "POST" && cancelMatch) {
-        const id = cancelMatch[1];
-        const position = queue.findIndex((entry) => entry.jobId === id);
-        if (position >= 0) {
-          // Dequeue. A queued start never ran, so it is simply cancelled; a queued resume stays parked.
-          const [entry] = queue.splice(position, 1);
-          const jobStore = storeFor(entry.projectId);
-          const job = await jobStore.read(id);
-          if (job.state === "queued") {
-            Object.assign(job, { state: "cancelled", stage: "Removed from queue", completedAt: new Date().toISOString() });
-            await jobStore.writeState(job);
-            await jobStore.appendEvent(id, { type: "job.dequeued", state: job.state, message: "Removed from queue" });
-          }
-          drain();
-          return json(response, 202, { ok: true, dequeued: true });
-        }
-        const run = [...runs.values()].find((item) => item.jobId === id);
-        if (!run) return json(response, 409, { error: "That run is not active." });
-        await run.factory.cancel(id);
-        return json(response, 202, { ok: true });
-      }
-      // Reopen a past run's brief and conversation as the project's interview draft. Nothing changes on any
-      // run until the revised brief is queued; discarding the draft leaves everything as it was.
-      const reviseMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/revise$/);
-      if (request.method === "POST" && reviseMatch) {
-        const id = reviseMatch[1];
-        if ((jobProject.get(id) ?? active.id) !== active.id) return json(response, 409, { error: "Open that run's project first; a revised brief belongs to its project's interview.", code: "revise_other_project" });
-        const current = runs.get(active.id)?.jobId;
-        if (current) await settleParked(active.id, current);
-        const job = await store.read(id);
-        if (!revisable(job)) return json(response, 409, { error: "Only a stopped or finished run's brief can be revised.", code: "revise_not_parked" });
-        const ready = [...(job.transcript ?? [])].reverse().find((message) => message.role === "assistant")?.content || "Here is the brief this run was queued with. Tell me what to change.";
-        const draft = {
-          provider: job.provider,
-          messages: job.transcript?.length ? job.transcript : [{ role: "assistant", content: ready }],
-          revises: id,
-          savedAt: new Date().toISOString(),
-          // The stopped run that queuing this brief sets aside, so the review page can name it first.
-          replaces: await blockerFor(active.id),
-          // A queued brief passed the ready check, which requires every coverage area complete.
-          guide: { message: ready, status: "ready", coverage: Object.fromEntries(COVERAGE_KEYS.map((key) => [key, "complete"])), brief: job.brief, notices: job.notices ?? [] },
-        };
-        await mkdir(path.dirname(draftFile(active.dir)), { recursive: true });
-        await writeFile(draftFile(active.dir), JSON.stringify(draft, null, 2));
-        return json(response, 200, { draft });
-      }
-      const pauseMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/pause$/);
-      if (request.method === "POST" && pauseMatch) {
-        const run = [...runs.values()].find((item) => item.jobId === pauseMatch[1]);
-        if (!run) return json(response, 409, { error: "That run is not active." });
-        await run.factory.pause(pauseMatch[1]);
-        return json(response, 202, { ok: true, pausing: true });
-      }
-      const dismissMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/dismiss$/);
-      if (request.method === "POST" && dismissMatch) {
-        // Owner accepts a parked run as-is, which releases its project's queue. The rollback is a hard reset,
-        // so it never runs beside a writer: a live run, or a queued resume or recovery of this project.
-        const id = dismissMatch[1];
-        const projectId = jobProject.get(id) ?? active.id;
-        const jobStore = storeOfJob(id);
-        await settleParked(projectId, id);
-        const outcome = await exclusive(async () => {
-          const job = await jobStore.read(id);
-          if (!PARKED.has(job.state)) return { status: 409, body: { error: "Only a parked run can be dismissed." } };
-          if (runs.has(projectId) || queue.some((entry) => entry.projectId === projectId && entry.mode !== "start")) return { status: 409, body: { error: "This project has a running or queued writer; dismiss it after that writer parks." } };
-          await rollBack(job, jobStore);
-          job.dismissed = true;
-          await jobStore.writeState(job);
-          await jobStore.appendEvent(job.id, { type: "job.dismissed", state: job.state, message: "Dismissed by owner; queued runs may proceed" });
-          return { status: 202, body: { job } };
-        });
-        if (outcome.status === 202) await drain();
-        return json(response, outcome.status, outcome.body);
-      }
-      const backupMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/backup-confirmed$/);
-      if (request.method === "POST" && backupMatch) {
-        // The owner backed up data/. A running build reads the file at deploy; a run parked waiting for it resumes
-        // straight into the deploy (no review, repair or model call).
-        const id = backupMatch[1];
-        const projectId = jobProject.get(id) ?? active.id;
-        const jobStore = storeOfJob(id);
-        await settleParked(projectId, id);
-        const outcome = await exclusive(async () => {
-          const job = await jobStore.read(id);
-          if (!backupStatus(job, null).needed) return { status: 409, body: { error: "This run does not change how the app stores its data, so it needs no backup." } };
-          const confirmation = await writeConfirmation(jobStore.jobDir(id), job);
-          const waiting = PARKED.has(job.state) && job.error?.code === "backup_unconfirmed" && !job.dismissed;
-          if (waiting) {
-            Object.assign(job, { dataBackupConfirmed: confirmation, dataBackupConfirmedAt: confirmation.at });
-            await jobStore.writeState(job);
-          }
-          await jobStore.appendEvent(id, { type: "data.backup_confirmed", state: job.state, message: "Owner confirmed data/ is backed up." });
-          return { status: 202, body: { dataBackup: backupStatus(job, confirmation), resumed: waiting }, waiting };
-        });
-        if (outcome.waiting) await enqueue(projectId, id, "resume", { front: true });
-        return json(response, outcome.status, outcome.body);
-      }
-      const rollbackMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/rollback$/);
-      if (request.method === "POST" && rollbackMatch) {
-        const id = rollbackMatch[1];
-        const projectId = jobProject.get(id) ?? active.id;
-        const jobStore = storeOfJob(id);
-        const outcome = await exclusive(async () => {
-          const job = await jobStore.read(id);
-          if (projectBusy(projectId)) return { status: 409, body: { error: "This project has a running or queued run; roll back after it parks or finishes." } };
-          const list = await jobStore.list();
-          const prior = rollbackTarget(job, list);
-          if (!prior) return { status: 409, body: { error: "Only the newest shipped update of a project, with an earlier release to go back to, can be rolled back." } };
-          const tag = `solofactory/rolled-back/${job.id}`;
-          await jobStore.commit(`Before rolling back ${job.id}`); // hand edits since the release go under the tag too, not lost to the reset
-          await jobStore.git("tag", tag); // the rolled-back code stays recoverable by hand
-          // relaunch never calls the model, so no provider is needed.
-          const appFactory = (run) => factories.get(run.id) ?? new SoloFactory({ store: jobStore, provider: { id: run.provider ?? "none" }, maxRepairs, autoStartRepairs });
-          if (job.deployment?.status === "live") await appFactory(job).stopDeployment(job.id);
-          const after = await dataShape(jobStore.appDir(job.id));
-          // ponytail: a run deployed before shapes were recorded has none to compare; any data/ then gets the restore statement.
-          const changes = job.dataShape ? shapeChanges(job.dataShape, after) : [];
-          const restore = job.dataShape ? changes.length > 0 : after.length > 0;
-          await jobStore.reset(job.baseCommit);
-          const name = prior.brief?.workingName || prior.id;
-          const label = prior.release?.number ? `${name} (release ${prior.release.number})` : name;
-          const message = restore
-            ? `Rolled back to ${label}. Press Stop, restore the copy of data/ you backed up before this update, then press Relaunch so the app reads it.`
-            : `Rolled back to ${label}. Your app's data kept the same shape, so the older version can read it.`;
-          const rolled = await jobStore.read(id);
-          rolled.rolledBack = true;
-          rolled.rollback = { at: new Date().toISOString(), tag, previousJobId: prior.id, previousName: name, release: job.release?.number ?? null, previousRelease: prior.release?.number ?? null, changes: changes.slice(0, 5), restore, message };
-          await jobStore.writeState(rolled);
-          await jobStore.appendEvent(id, { type: "job.rolled_back", state: rolled.state, tag, message: changes.length ? `${message} Changed: ${changes.slice(0, 5).join("; ")}.` : message });
-          const factory = appFactory(prior);
-          factories.set(prior.id, factory); // keeps the relaunched child reachable for stop-app and shutdown
-          try { await factory.relaunch(prior.id); }
-          catch (error) {
-            rolled.rollback.relaunchError = error.message;
-            await jobStore.writeState(rolled);
-          }
-          return { status: 200, body: { job: rolled, previous: await jobStore.read(prior.id) } };
-        });
-        return json(response, outcome.status, outcome.body);
-      }
-      const featureRecoveryMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/recovery-(plan|start)$/);
-      if (request.method === "POST" && featureRecoveryMatch) {
-        const [ , id, action] = featureRecoveryMatch;
-        const projectId = jobProject.get(id) ?? active.id;
-        const jobStore = storeOfJob(id);
-        await settleParked(projectId, id);
-        const job = await jobStore.read(id);
-        const next = continuationAction(job, { maxRepairs, busy: runs.has(projectId) || queue.some(entry => entry.jobId === id) });
-        if (!PARKED.has(job.state) || job.dismissed || runs.has(projectId) || queue.some(entry => entry.projectId === projectId && entry.mode !== "start")) return json(response, 409, { error: "Feature recovery requires an idle, unresolved parked run. Pause an active run first.", nextAction: next });
-        if (next.action === "none") return json(response, 409, { error: next.reason, nextAction: next });
-        if (action === "plan" && !admitsPlanning(next)) return json(response, 409, { error: `Prepare repair plan is not the next step: ${next.reason}`, nextAction: next });
-        const body = await readJson(request);
-        if (action === "start") {
-          try { await validateRecoveryApproval({ store: jobStore }, job, body.planDigest); }
-          catch (error) { return json(response, 409, { error: error.message }); }
-        } else if (job.recoveryPhase && !["planning", "plan_failed", "ready", "running", "built"].includes(job.recoveryPhase.status)) return json(response, 409, { error: "This run already has an active recovery plan." });
-        else {
-          try { await assertPlanInputsRevised(jobStore, job); }
-          catch (error) { return json(response, 409, { error: error.message, nextAction: error.details.nextAction, blockers: error.details.blockers }); }
-        }
-        if (body.guidance !== undefined && (typeof body.guidance !== "string" || body.guidance.length > 6000)) return json(response, 400, { error: "Recovery plan feedback must be text of at most 6000 characters." });
-        try { assertBatch(body.features); } catch (error) { return json(response, 400, { error: error.message }); }
-        if (runs.has(projectId) || queue.some(entry => entry.projectId === projectId && entry.mode !== "start")) return json(response, 409, { error: "The project acquired another writer; retry after it parks." });
-        await enqueue(projectId, id, `recovery-${action}`, { front: true, planDigest: body.planDigest, guidance: body.guidance ?? "", features: body.features });
-        return json(response, 202, { accepted: true, jobId: id });
-      }
-      const amendMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/recovery-review$/);
-      if (request.method === "POST" && amendMatch) {
-        const [ , id] = amendMatch;
-        const projectId = jobProject.get(id) ?? active.id;
-        const jobStore = storeOfJob(id);
-        await settleParked(projectId, id);
-        const job = await jobStore.read(id);
-        const busy = runs.has(projectId) || queue.some(entry => entry.projectId === projectId && entry.mode !== "start");
-        // Bounded, never truncated: the plan plus a small envelope; the controller repeats every check under ownership.
-        let body;
-        try { body = await readJson(request, MAX_AMENDED_PLAN_BYTES + 100_000); }
-        catch (error) { return json(response, error.code === "body_too_large" ? 413 : 400, { error: error.code === "body_too_large" ? `The corrected plan exceeds ${MAX_AMENDED_PLAN_BYTES} bytes.` : error.message, code: error.code === "body_too_large" ? "amendment_too_large" : "amendment_invalid" }); }
-        try { await assertPlanAmendable(jobStore, job, { phaseId: body.phaseId, plan: body.plan }, { maxRepairs, busy: busy || queue.some(entry => entry.jobId === id) }); }
-        catch (error) { return json(response, error.details?.status ?? 500, { error: error.message, code: error.code, nextAction: continuationAction(job, { maxRepairs, busy }) }); }
-        await enqueue(projectId, id, "recovery-review", { front: true, submission: { phaseId: body.phaseId, plan: body.plan } });
-        return json(response, 202, { accepted: true, jobId: id });
-      }
-      // A spec the owner adds after intake joins the run the way intake attachments do: a file in .factory/uploads
-      // named in the transcript. Every input digest, plan request and review then includes it.
-      const inputMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/inputs$/);
-      if (request.method === "POST" && inputMatch) {
-        const [ , id] = inputMatch;
-        const projectId = jobProject.get(id) ?? active.id;
-        const jobStore = storeOfJob(id);
-        await settleParked(projectId, id);
-        const busy = () => runs.has(projectId) || queue.some(entry => entry.projectId === projectId && entry.mode !== "start");
-        const parked = (job) => !busy() && continuationAction(job, { maxRepairs }).action !== "none";
-        if (!parked(await jobStore.read(id))) return json(response, 409, { error: "Inputs can be added only to an idle, unresolved parked run. Pause an active run first." });
-        const name = String(url.searchParams.get("name") ?? "").replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^[-.]+/, "");
-        if (!INPUT_EXTENSIONS.test(name)) return json(response, 400, { error: "Specs and prototypes can be md, txt, json, html, yaml, csv, pdf or image files." });
-        let bytes;
-        try { bytes = await readBytes(request, MAX_UPLOAD_BYTES); }
-        catch (error) { return json(response, 413, { error: `The file exceeds ${MAX_UPLOAD_BYTES} bytes.` }); }
-        if (!bytes.length) return json(response, 400, { error: "The file is empty." });
-        // Re-read after the body: a run may have started while it streamed.
-        const job = await jobStore.read(id);
-        if (!parked(job)) return json(response, 409, { error: "The run acquired a writer; retry after it parks." });
-        const relative = path.posix.join(".factory", "uploads", `${Date.now().toString(36)}-${name}`);
-        await mkdir(path.join(jobStore.appDir(id), ".factory", "uploads"), { recursive: true });
-        await writeFile(path.join(jobStore.appDir(id), relative), bytes);
-        job.transcript = [...(job.transcript ?? []), { role: "user", content: `Attached file: ${relative}` }];
-        await jobStore.writeState(job);
-        await jobStore.appendEvent(id, { type: "inputs.added", state: job.state, message: `Owner added ${relative}` });
-        return json(response, 200, { path: relative, bytes: bytes.length });
-      }
-      // Owner waiver of one stuck reviewer test; the run then waits for Resume.
-      const waiveMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/waive-proof$/);
-      if (request.method === "POST" && waiveMatch) {
-        const projectId = jobProject.get(waiveMatch[1]) ?? active.id;
-        await settleParked(projectId, waiveMatch[1]);
-        if (runs.has(projectId) || queue.some(entry => entry.projectId === projectId && entry.mode !== "start")) return json(response, 409, { error: "Pause the active run before waiving a test." });
-        const jobStore = storeFor(projectId);
-        const job = await jobStore.read(waiveMatch[1]);
-        const { proof, reason } = await readJson(request);
-        const factory = new SoloFactory({ store: jobStore, provider: providerFactory(job.provider, job.models), maxRepairs, autoStartRepairs });
-        try { return json(response, 200, { job: await factory.waiveProof(job.id, String(proof ?? ""), String(reason ?? "")) }); }
-        catch (error) { return json(response, 409, { error: error.message, code: error.code }); }
-      }
-      const packetMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/recovery-plan-packet$/);
-      if (request.method === "GET" && packetMatch) {
-        const jobStore = storeOfJob(packetMatch[1]);
-        const job = await jobStore.read(packetMatch[1]);
-        const next = continuationAction(job, { maxRepairs });
-        // Blocked plans need a correction; a ready plan offers a replacement as its alternative.
-        if (next.action !== "amend-plan" && !next.alternatives?.some((item) => item.action === "amend-plan")) return json(response, 409, { error: next.reason, nextAction: next });
-        response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "content-disposition": `attachment; filename="plan-help-${job.id}.json"` });
-        return response.end(JSON.stringify(await amendmentPacket(jobStore, job), null, 2));
-      }
-      const resumeMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/resume$/);
-      if (request.method === "POST" && resumeMatch) {
-        const projectId = jobProject.get(resumeMatch[1]) ?? active.id;
-        await settleParked(projectId, resumeMatch[1]);
-        const jobStore = storeFor(projectId);
-        const job = await ensureRecovery(await jobStore.read(resumeMatch[1]), jobStore);
-        const next = continuationAction(job, { maxRepairs, busy: queue.some((entry) => entry.jobId === job.id) || runs.get(projectId)?.jobId === job.id });
-        if (next.action !== "resume") return json(response, 409, { error: next.endpoint ? `${next.reason} Next: ${next.label} (POST ${next.endpoint}).` : next.reason, nextAction: next });
-        try { await assertPlanReviewable(jobStore, job, maxRepairs); } catch (error) { return json(response, 409, { error: error.message, code: error.code, nextAction: next }); }
-        const { features } = await readJson(request);
-        try { assertBatch(features); } catch (error) { return json(response, 400, { error: error.message }); }
-        if (features && job.recoveryPhase?.status !== "running") return json(response, 400, { error: "A batch size applies only to an approved repair plan that is running." });
-        // Front of the queue: resolving a parked run is what unblocks everything behind it.
-        await enqueue(projectId, job.id, "resume", { front: true, features });
-        return json(response, 202, { job, resumed: true, queued: queue.some((entry) => entry.jobId === job.id) });
-      }
-      const relaunchMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/relaunch$/);
-      if (request.method === "POST" && relaunchMatch) {
-        const jobStore = storeOfJob(relaunchMatch[1]);
-        const job = await jobStore.read(relaunchMatch[1]);
-        const factory = factories.get(job.id) ?? new SoloFactory({ store: jobStore, provider: providerFactory(job.provider, job.models), maxRepairs, autoStartRepairs });
-        factories.set(job.id, factory); // keeps the relaunched child reachable for shutdown
-        try {
-          return json(response, 200, { job: await factory.relaunch(job.id) });
-        } catch (error) {
-          if (error.code === "not_relaunchable") return json(response, 409, { error: error.message });
-          throw error;
-        }
-      }
-      const stopAppMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/stop-app$/);
-      if (request.method === "POST" && stopAppMatch) {
-        const jobStore = storeOfJob(stopAppMatch[1]);
-        const job = await jobStore.read(stopAppMatch[1]);
-        const factory = factories.get(job.id) ?? new SoloFactory({ store: jobStore, provider: providerFactory(job.provider, job.models), maxRepairs, autoStartRepairs });
-        try {
-          return json(response, 200, { job: await factory.stopDeployment(job.id) });
-        } catch (error) {
-          if (error.code === "not_live") return json(response, 409, { error: error.message });
-          throw error;
-        }
-      }
-      // Move a queued new run one place up or down among its own project's queued new runs. Resumes and
-      // repairs keep their place at the front: they unblock the project, so they never wait behind a new brief.
-      const moveMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/queue-move$/);
-      if (request.method === "POST" && moveMatch) {
-        const body = await readJson(request);
-        if (!["up", "down"].includes(body.direction)) return json(response, 400, { error: "direction must be up or down." });
-        const at = queue.findIndex((entry) => entry.jobId === moveMatch[1]);
-        if (at < 0 || queue[at].mode !== "start") return json(response, 409, { error: "Only a queued new run can be moved." });
-        const peers = queue.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.projectId === queue[at].projectId && entry.mode === "start");
-        const mine = peers.findIndex(({ index }) => index === at);
-        const other = peers[body.direction === "up" ? mine - 1 : mine + 1];
-        if (!other) return json(response, 409, { error: `That run is already ${body.direction === "up" ? "first" : "last"} in its project's queue.` });
-        [queue[at], queue[other.index]] = [queue[other.index], queue[at]];
-        return json(response, 200, { ok: true, queue: queue.filter((entry) => entry.projectId === queue[at].projectId).map((entry) => entry.jobId) });
-      }
-      const restartMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/restart$/);
-      if (request.method === "POST" && restartMatch) {
-        const projectId = jobProject.get(restartMatch[1]) ?? active.id;
-        await settleParked(projectId, restartMatch[1]);
-        const job = await storeFor(projectId).read(restartMatch[1]);
-        const { fromSlice } = await readJson(request);
-        if (!PARKED.has(job.state) || queue.some((entry) => entry.jobId === job.id)) return json(response, 409, { error: "Only a parked run can be restarted from a slice." });
-        const index = (job.sliceDone ?? []).indexOf(fromSlice);
-        if (index < 1) return json(response, 400, { error: index === 0 ? "Restarting from the first slice is a fresh run; use start over." : `Slice ${fromSlice} has not completed in this run.` });
-        await enqueue(projectId, job.id, "restart", { front: true, fromSlice });
-        return json(response, 202, { job, restartedFrom: fromSlice });
-      }
-      const recoveryMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/recovery-packet$/);
-      if (request.method === "GET" && recoveryMatch) {
-        const jobStore = storeOfJob(recoveryMatch[1]);
-        const preserved = await ensureRecovery(await jobStore.read(recoveryMatch[1]), jobStore);
-        const enriched = await withReviewDiagnostics(preserved, jobStore.appDir());
-        const job = withContinuation({ ...enriched, recovery: enriched.recovery ?? buildRecovery(enriched, jobStore.appDir(), undefined, { maxRepairs }) }, { maxRepairs });
-        if (!job.recovery || !["failed", "interrupted", "cancelled", "paused"].includes(job.state)) {
-          return json(response, 409, { error: "That run does not need recovery." });
-        }
-        response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-        return response.end(buildRecoveryPacket(job));
-      }
-      const retryMatch = url.pathname.match(/^\/api\/jobs\/([a-z0-9-]+)\/retry$/);
-      if (request.method === "POST" && retryMatch) {
-        const projectId = jobProject.get(retryMatch[1]) ?? active.id;
-        await settleParked(projectId, retryMatch[1]);
-        const jobStore = storeFor(projectId);
-        const original = await jobStore.read(retryMatch[1]);
-        if (runs.get(projectId)?.jobId === original.id) return json(response, 409, { error: "That run is still active." });
-        const job = await jobStore.create({ brief: original.brief, transcript: original.transcript, provider: original.provider, models: original.models ?? null, notices: briefNotices(original.brief), featureReview: original.featureReview ?? featureReview });
-        // Starting over replaces the original, so it no longer holds the queue, and the new run goes first.
-        await supersede(original, jobStore);
-        await enqueue(projectId, job.id, "start", { front: true });
-        return json(response, 202, { job, retriedFrom: original.id });
-      }
-
       if (request.method === "GET") return serveStatic(response, url.pathname);
       return json(response, 404, { error: "Not found" });
     } catch (error) {
@@ -1100,23 +416,8 @@ export async function createSoloFactoryServer(options = {}) {
 
   return {
     server,
-    appsRestarted: Promise.all(restarts), // settles when every startup restart has gone live or failed
     updateSettled: () => updater.settled(), // settles once the latest Update now run has recorded its outcome
-    get store() {
-      return store;
-    },
     async close() {
-      closing = true;
-      queue.length = 0;
-      // A drain already past its `closing` check launches its run after a few awaits; snapshot only
-      // once it settles, or that run is never cancelled and deploys an app after shutdown.
-      await draining;
-      const live = [...runs.values()];
-      await Promise.all(live.map((run) => run.factory.cancel(run.jobId, { shutdown: true }).catch(() => {})));
-      await Promise.all(live.map((run) => run.promise));
-      await draining;
-      await Promise.all([...factories.values()].map((factory) => factory.shutdown()));
-      await Promise.all(restarts); // a restart mid-check sees its app killed above and settles
       // server.close() waits for every open request to finish, so one stalled request (a
       // browser tab mid-fetch) kept the process alive after SIGTERM. Give in-flight requests a
       // short grace period, then drop whatever connections remain.
@@ -1137,6 +438,16 @@ const isFactoryProject = (dir) => stat(path.join(dir, ".factory", "config")).the
 // Files SoloFactory itself writes into a project; kept out of git so the factory's gates see a clean tree.
 const UI_IGNORES = ["/.factory/draft-brief.json", "/.factory/uploads/"];
 const UNFINISHED = new Set(["queued", "failed", "interrupted", "cancelled", "paused"]);
+const execFileAsync = promisify(execFile);
+const NO_CLI = "The factory CLI was not found, so no project was made. Install BigFactory (it needs Python 3.9 or newer; see docs/INSTALL.md) or set SOLOFACTORY_FACTORY_BIN, then try again.";
+// A 0.14.0 project's runs, read only: .solofactory/runs/<id>/state.json, newest first. A bad file is skipped.
+export async function runsOf(dir) {
+  const base = path.join(dir, ".solofactory", "runs");
+  const names = (await readdir(base, { withFileTypes: true }).catch(() => [])).filter((e) => e.isDirectory() && /^[a-z0-9-]+$/.test(e.name));
+  const jobs = await Promise.all(names.map((e) => readFile(path.join(base, e.name, "state.json"), "utf8").then(JSON.parse).catch(() => null)));
+  return jobs.filter((job) => job && typeof job === "object" && typeof job.id === "string")
+    .sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+}
 // What factory init adds to a project that has a repo (bigfactory cmd_init), for the migration's yes card.
 const MIGRATE_FILES = [".ailib/factory/ (the factory CLI, vendored)", ".factory/config (level: vibe, target: web)",
   "README.md (if missing)", ".gitignore lines (.aai/HANDOFF.md, /.factory/afk.md, /.factory/inbox/)", ".gitattributes (if missing)",
@@ -1163,73 +474,13 @@ async function discoverProjects(root) {
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".") || (parent === "" && entry.name === "projects")) continue;
       const id = parent ? `${parent}/${entry.name}` : entry.name;
-      // Anything under projects/ counts (a hand-seeded folder is initialised on first open);
+      // Anything under projects/ counts;
       // directly under root only git repos do, so .aai/, .ailib/, node_modules/ never appear.
       if (!parent && !(await stat(path.join(root, id, ".git")).catch(() => null))) continue;
-      const runs = await new JobStore(path.join(root, id)).list();
-      // Queued runs wait behind the run that holds the project, so that run (often a parked one) is the one shown.
-      const last = runs.find((r) => r.state !== "queued" && !r.dismissed) ?? runs.find((r) => !r.dismissed) ?? null;
-      projects.push({ id, name: entry.name, path: path.join(root, id), factory: await isFactoryProject(path.join(root, id)), runCount: runs.length, lastRun: last ? { id: last.id, state: last.state, createdAt: last.createdAt, workingName: last.brief?.workingName ?? null } : null });
+      projects.push({ id, name: entry.name, path: path.join(root, id), factory: await isFactoryProject(path.join(root, id)) });
     }
   }
   return projects.sort((a, b) => a.name.localeCompare(b.name));
-}
-
-// .factory/logs is shared by a project's runs and each run rewrites it, so only the most recently started run owns it.
-async function isLatestRun(store, job) {
-  if (!job.startedAt) return false;
-  const started = (await store.list()).filter((run) => run.startedAt);
-  return started.sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0]?.id === job.id;
-}
-
-async function runLogs(store) {
-  const names = await readdir(path.join(store.project, ".factory", "logs")).catch(() => []);
-  return names.filter((name) => name.endsWith(".log") && !name.includes("/") && !name.includes("\\")).sort();
-}
-
-const LOG_TAIL_BYTES = 64 * 1024;
-// Regular files only (a symlink could point anywhere), last 64 KB.
-async function logTail(file) {
-  const info = await lstat(file).catch(() => null);
-  if (!info?.isFile()) return null;
-  const handle = await open(file, "r");
-  try {
-    const length = Math.min(info.size, LOG_TAIL_BYTES);
-    const { buffer, bytesRead } = await handle.read(Buffer.alloc(length), 0, length, info.size - length);
-    return buffer.subarray(0, bytesRead).toString("utf8");
-  } finally {
-    await handle.close();
-  }
-}
-
-async function ensureRecovery(job, store) {
-  if (!job.error || job.recovery?.version === 2 || !["failed", "interrupted", "cancelled"].includes(job.state)) return job;
-  const logDir = path.join(store.appDir(job.id), ".factory", "logs");
-  let names = [];
-  try {
-    names = (await readdir(logDir)).filter((name) => name.endsWith(".log"));
-  } catch {
-    // A restart can happen before the first log is created.
-  }
-  const messageLogPath = job.error.message?.match(/See (\/.*?\.log)\.?$/)?.[1] ?? null;
-  // Only the failing turn's log: earlier turns' output (specs, source) would match blocker words.
-  // It is the log the error names, else the newest one.
-  const named = messageLogPath && path.dirname(messageLogPath) === logDir && names.includes(path.basename(messageLogPath)) ? path.basename(messageLogPath) : null;
-  const dated = await Promise.all(names.map(async (name) => ({ name, at: (await stat(path.join(logDir, name)).catch(() => null))?.mtimeMs ?? 0 })));
-  const failing = named ?? dated.sort((a, b) => b.at - a.at)[0]?.name;
-  const diagnostics = detectProviderDiagnostics(failing ? await readFile(path.join(logDir, failing), "utf8").catch(() => "") : "");
-  job.error.details ||= {};
-  job.error.details.logPath ||= messageLogPath;
-  job.recovery = buildRecovery(job, store.appDir(job.id), diagnostics, { legacy: true });
-  await store.writeState(job);
-  await store.appendEvent(job.id, {
-    type: "recovery.prepared",
-    state: job.state,
-    message: diagnostics.length
-      ? `Recovery prepared with ${diagnostics.length} concrete blocker${diagnostics.length === 1 ? "" : "s"}`
-      : "Recovery prepared from preserved run evidence",
-  });
-  return job;
 }
 
 // The built-in profiles. Claude sends no models, so its runs use the env and built-in stage choices exactly as
@@ -1290,7 +541,6 @@ function requireProvider(id, fixtureMode) {
 
 const IMAGE_EXTENSIONS = /\.(png|jpe?g|gif|webp)$/i;
 const MAX_UPLOAD_BYTES = 20_000_000;
-const INPUT_EXTENSIONS = /\.(md|markdown|txt|json|html?|ya?ml|csv|pdf|png|jpe?g|gif|webp)$/i;
 
 async function readBytes(request, limit) {
   const chunks = [];

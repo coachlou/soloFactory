@@ -6,16 +6,10 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { promisify } from "node:util";
-import { JobStore } from "../src/store.mjs";
-import { SoloFactory } from "../src/factory.mjs";
-import { createFixtureProvider } from "../src/fixture-provider.mjs";
 import { createSoloFactoryServer } from "../src/server.mjs";
 import { BACKUP_REMOTE, backupState, connectBackup, disconnectBackup, ghGitHub, pushBackup, readBackup, setBackupEnabled } from "../src/github-backup.mjs";
 
 const run = promisify(execFile);
-const brief = { workingName: "Pocket Pulse", acceptanceScenarios: ["A user records a score."] };
-const transcript = [{ role: "user", content: "A daily tracker with clear acceptance behavior." }];
-const types = async (store, id) => (await store.events(id, Infinity)).map((event) => event.type);
 const remoteGit = async (bare, ...args) => (await run("git", args, { cwd: bare })).stdout.trim();
 const remoteTags = async (bare) => (await remoteGit(bare, "tag", "--list")).split("\n").filter(Boolean).sort();
 
@@ -51,23 +45,33 @@ function fakeGitHub(root) {
   };
 }
 
+// A project repo standing in for what the factory ships: each release is a commit tagged solofactory/release/N,
+// then a backup push, as the old engine did after a deploy (it is gone; BigFactory releases call Back up now).
+function gitRepo(dir) {
+  const git = async (...args) => (await run("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir })).stdout.trim();
+  return {
+    git,
+    init: async () => { await git("init", "-q", "-b", "main"); await writeFile(path.join(dir, ".gitignore"), ".solofactory/\n"); },
+    commit: async (message) => { await git("add", "-A"); await git("commit", "-q", "--allow-empty", "-m", message); return git("rev-parse", "HEAD"); },
+    reset: (commit) => git("reset", "-q", "--hard", commit),
+  };
+}
+
 async function project(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), "solo-factory-backup-"));
   const dir = path.join(root, "projects", "demo");
   await mkdir(dir, { recursive: true });
-  const store = new JobStore(dir);
+  const store = gitRepo(dir);
   await store.init();
   const github = fakeGitHub(root);
-  const factories = [];
-  t.after(() => Promise.all(factories.map((factory) => factory.shutdown())));
+  let number = 0;
   const release = async () => {
-    const job = await store.create({ brief, transcript, provider: "fixture" });
-    const factory = new SoloFactory({ store, provider: createFixtureProvider(), github });
-    factories.push(factory);
-    const result = await factory.start(job.id);
-    assert.equal(result.state, "completed", result.error?.message);
-    const backup = await factory.backup;
-    return { result, backup };
+    number += 1;
+    await writeFile(path.join(dir, "app.txt"), `release ${number}\n`);
+    const commit = await store.commit(`release ${number}`);
+    await store.git("tag", `solofactory/release/${number}`);
+    const backup = await pushBackup(dir, { github, release: { number } });
+    return { result: { state: "completed", release: { number, commit } }, backup };
   };
   return { root, dir, store, github, release };
 }
@@ -76,7 +80,7 @@ test("with no backup set up, a release pushes nothing and adds no remote", async
   const { dir, store, github, release } = await project(t);
   const { result, backup } = await release();
   assert.equal(result.release.number, 1);
-  assert.equal(backup, null);
+  assert.deepEqual(backup, { skipped: "not_connected" });
   assert.deepEqual(github.calls, []);
   assert.equal(await store.git("remote"), "");
   assert.deepEqual(await backupState(dir), { connected: false, enabled: false });
@@ -109,7 +113,6 @@ test("turning backup on pushes every release so far, then each new release pushe
   assert.equal(backup.ok, true, backup.reason);
   assert.equal(await remoteGit(bare, "rev-parse", "main"), result.release.commit);
   assert.deepEqual(await remoteTags(bare), ["solofactory/release/1", "solofactory/release/2", "solofactory/release/3"]);
-  assert.ok((await types(store, result.id)).includes("backup.pushed"));
   assert.equal((await backupState(dir)).lastGood.release, 3);
 });
 
@@ -144,7 +147,6 @@ test("a main changed on GitHub by hand is never overwritten, and the deploy stil
   assert.equal(result.state, "completed");
   assert.equal(backup.ok, false);
   assert.match(backup.reason, /changed outside SoloFactory/);
-  assert.ok((await types(store, result.id)).includes("backup.failed"));
 });
 
 test("a repo made public pauses the backup, and a key-shaped value blocks the push", async (t) => {
@@ -224,12 +226,11 @@ test("the backup API reads, connects, turns on, backs up now and disconnects the
   const github = fakeGitHub(root);
   const dir = path.join(root, "projects", "demo");
   await mkdir(dir, { recursive: true });
-  const store = new JobStore(dir);
+  const store = gitRepo(dir);
   await store.init();
   await store.commit("first");
   const app = await createSoloFactoryServer({ home: root, root, fixtureMode: true, github });
   t.after(() => app.close().catch(() => {}));
-  await app.appsRestarted;
   const port = await new Promise((resolve) => app.server.listen(0, "127.0.0.1", () => resolve(app.server.address().port)));
   const base = `http://127.0.0.1:${port}/api/projects/backup`;
   const call = async (suffix, method = "GET", body) => {
