@@ -53,6 +53,9 @@ Two consequences that shape this whole runbook:
 - **It needs a signed-in `claude` or `codex` CLI.** Without one, the app starts but refuses
   to build with *"Select an authenticated subscription provider."* There are no API keys to
   enter — a subscription login is the whole authentication story.
+- **It needs BigFactory's `factory` CLI and Python 3.9 or newer.** From 1.0.0 every build runs
+  through that CLI, and there is no built-in engine to fall back on. This runbook does not
+  install the CLI. If it is missing, say so plainly and stop before A6; do not improvise an install.
 - **The last step is a browser, not a command.** Success looks like a web page, and you must
   tell them that before they see it.
 
@@ -237,11 +240,11 @@ the two LTS lines: **Node 26 LTS** (recommended) and **Node 24 LTS**. `v24.3.0` 
 start it, with a warning, because they are untested and builds can fail on them; below 22 it
 will not start.
 
-**Python and the factory CLI (the Board page only):** the Board (`/board`) runs BigFactory's
-`factory` CLI, which needs Python 3.9 or newer (`python3 --version`). SoloFactory finds the CLI
-from `SOLOFACTORY_FACTORY_BIN`, then `factory` on PATH, then a project's
-`.ailib/factory/factory`. If none is found or it cannot run, the Board says so; the rest of
-SoloFactory works without it.
+**Python and the factory CLI (required from 1.0.0):** builds run BigFactory's `factory` CLI,
+which needs Python 3.9 or newer (`python3 --version`). SoloFactory finds the CLI from
+`SOLOFACTORY_FACTORY_BIN`, then `factory` on PATH, then a project's `.ailib/factory/factory`.
+Check it with `command -v factory`. If none is found, the app still opens, but creating a project
+fails with *factory CLI not found* and nothing is created. There is no 0.14.0 fallback.
 
 **macOS already has** `curl`, `tar`, `rsync`, and `bash`. Do not install those, and do not
 mention them.
@@ -916,6 +919,13 @@ could change or remove them:
 - *What this run did* on the run panel lists the run's summary, a risk line (changed dependencies, deleted files) and *How do you know it works?*. The risk line is information only and never holds a run. Runs from before the update show less, because they did not record it.
 - The Guide asks its questions a little differently (who uses the app first, a recommendation at real choices). Projects, briefs and runs are unchanged.
 - Nothing to migrate by hand.
+
+**If they were below 1.0.0 before the update**, say in one breath that builds now run through BigFactory's `factory` CLI and show on the Board, and that older projects need one **Move** before they build again. What you need to know yourself:
+
+- The built-in engine is gone. Without the `factory` CLI, creating a project fails with a plain message and nothing is created.
+- A project from 0.14.0 or earlier shows as *older*. **Move** it (vendors the CLI into `.ailib/factory/`, writes `.factory/config`), then **Re-add** an old run on the Board to continue it. Resume, Retry and Restart on an old run lead there.
+- Backup to GitHub no longer pushes by itself after a release; push it from Settings.
+- Nothing to migrate by hand beyond the Move.
 
 **If they were below 0.13.0 before the update**, say in one breath that SoloFactory now supports Node 26 LTS (recommended) and Node 24 LTS, each good release of an app gets a numbered tag, and they can turn on a GitHub backup per project if they want one. What you need to know yourself:
 
