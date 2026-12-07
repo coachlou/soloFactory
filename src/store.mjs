@@ -9,7 +9,7 @@ import { proofResults } from "./summary.mjs";
 
 const execFileAsync = promisify(execFile);
 const templatesRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "templates", "project");
-// Discovery anchor appended to the project's CLAUDE.md/AGENTS.md; the "ambient folder" marker is what makes it idempotent.
+// Discovery anchor appended to the project's CLAUDE.md/AGENTS.md/GEMINI.md; the "ambient folder" marker is what makes it idempotent.
 const ANCHOR = `## Ambient folder
 
 This project is an ambient folder: SoloFactory builds it.
@@ -69,7 +69,7 @@ export class JobStore {
       const body = await readFile(path.join(templatesRoot, file), "utf8");
       await writeFile(target, body.replaceAll("{{NAME}}", name));
     }
-    for (const file of ["CLAUDE.md", "AGENTS.md"]) {
+    for (const file of ["CLAUDE.md", "AGENTS.md", "GEMINI.md"]) {
       const target = path.join(this.project, file);
       const current = await readFile(target, "utf8").catch(() => "");
       if (current.includes("ambient folder")) continue;
@@ -84,8 +84,10 @@ export class JobStore {
       rules = rules.replace(OLD_LEAD, (await readFile(path.join(templatesRoot, "instructions.md"), "utf8")).split("\n\n")[1] + "\n");
       await writeFile(instructions, rules);
     }
-    if (!rules.includes("## The app is live")) {
-      await writeFile(instructions, `${rules}${rules.endsWith("\n") ? "" : "\n"}${await readFile(path.join(templatesRoot, "live-app.md"), "utf8")}`);
+    for (const [heading, file] of [["## The app is live", "live-app.md"], ["## Capabilities", "capabilities.md"]]) {
+      if (rules.includes(heading)) continue;
+      rules = `${rules}${rules.endsWith("\n") ? "" : "\n"}${await readFile(path.join(templatesRoot, file), "utf8")}`;
+      await writeFile(instructions, rules);
     }
   }
 
