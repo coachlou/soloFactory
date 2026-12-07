@@ -574,6 +574,7 @@ test("init scaffolds project context once and never overwrites it", async () => 
   const identity = path.join(root, ".aai", "identity.md");
   assert.match(await readFile(identity, "utf8"), new RegExp(`\\*\\*Name:\\*\\* ${path.basename(root)}`));
   assert.match(await readFile(path.join(root, "CLAUDE.md"), "utf8"), /Read `\.aai\/instructions\.md`/);
+  assert.match(await readFile(path.join(root, "GEMINI.md"), "utf8"), /Read `\.aai\/instructions\.md`/);
   assert.match(await readFile(path.join(root, ".gitignore"), "utf8"), /^\.aai\/memory\/$/m);
   const review = path.join(root, ".aai", "review.md");
   assert.match(await readFile(review, "utf8"), new RegExp(`# Review rules — ${path.basename(root)}`));
@@ -599,6 +600,8 @@ test("init adds the live-app rules once, including to projects scaffolded before
   const text = await readFile(instructions, "utf8");
   assert.ok(text.startsWith("# old project — Behavior\n\n- owner's own rule\n"), "existing rules kept");
   assert.equal(text.split("## The app is live").length, 2, "section appended exactly once");
+  assert.equal(text.split("## Capabilities").length, 2, "lookup section appended exactly once");
+  assert.match(text, /\.aai\/skills.*\n?.*\.ailib.*~\/\.ailib/s);
   assert.match(text, /data\//);
   assert.match(text, /hey solofactory/);
 });
